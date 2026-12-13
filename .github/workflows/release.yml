@@ -1,4 +1,4 @@
-name: Release WG Bypass Asuswrt-Merlin Extension
+name: Release WG Domain Router Asuswrt-Merlin Extension
 
 on:
   push:
@@ -18,16 +18,16 @@ jobs:
 
       - name: Package Release
         run: |
-          mkdir -p wg-bypass-merlin
-          cp install.sh wg-bypass userpage_wg_bypass.asp config.json LICENSE README.md wg-bypass-merlin/
-          chmod +x wg-bypass-merlin/install.sh wg-bypass-merlin/wg-bypass
-          tar -czf wg-bypass-merlin.tar.gz -C wg-bypass-merlin .
+          mkdir -p wg-domain-router-merlin
+          cp install.sh wg-domain-router userpage_wg_domain_router.asp config.json LICENSE README.md wg-domain-router-merlin/
+          chmod +x wg-domain-router-merlin/install.sh wg-domain-router-merlin/wg-domain-router
+          tar -czf wg-domain-router-merlin.tar.gz -C wg-domain-router-merlin .
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            wg-bypass-merlin.tar.gz
+            wg-domain-router-merlin.tar.gz
             install.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

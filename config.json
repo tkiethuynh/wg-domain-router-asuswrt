@@ -1,7 +1,7 @@
 {
   "enabled": "1",
   "wg_iface": "wgc1",
-  "ipset_name": "wg_bypass",
+  "ipset_name": "wg_domain_router",
   "fwmark": "0x1000",
   "wgc_mss": "1280",
   "extra_mss_iface": "",

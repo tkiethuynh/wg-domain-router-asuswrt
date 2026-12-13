@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# WG Bypass Installer for Asuswrt-Merlin
+# WG Domain Router Installer for Asuswrt-Merlin
 # Supports both local cloning (`sh install.sh`) and online single-command install
 # via GitHub Releases.
 
@@ -8,25 +8,25 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)"
 ONLINE_TMP=""
-ADDON_DIR="/jffs/addons/wg-bypass"
+ADDON_DIR="/jffs/addons/wg-domain-router"
 
 cleanup() {
     [ -n "$ONLINE_TMP" ] && rm -rf "$ONLINE_TMP"
 }
 trap cleanup EXIT
 
-if [ ! -f "$SCRIPT_DIR/wg-bypass" ] || [ ! -f "$SCRIPT_DIR/userpage_wg_bypass.asp" ]; then
+if [ ! -f "$SCRIPT_DIR/wg-domain-router" ] || [ ! -f "$SCRIPT_DIR/userpage_wg_domain_router.asp" ]; then
     echo "Local package files not found; downloading latest release archive..."
-    ONLINE_TMP="/tmp/wg-bypass-online-install.$$"
+    ONLINE_TMP="/tmp/wg-domain-router-online-install.$$"
     mkdir -p "$ONLINE_TMP"
-    curl -fsSL --retry 3 "https://github.com/tkiethuynh/wg-domain-bypass-asuswrt/releases/latest/download/wg-bypass-merlin.tar.gz" -o "$ONLINE_TMP/wg-bypass-merlin.tar.gz"
-    tar -xzf "$ONLINE_TMP/wg-bypass-merlin.tar.gz" -C "$ONLINE_TMP"
+    curl -fsSL --retry 3 "https://github.com/tkiethuynh/wg-domain-router-asuswrt/releases/latest/download/wg-domain-router-merlin.tar.gz" -o "$ONLINE_TMP/wg-domain-router-merlin.tar.gz"
+    tar -xzf "$ONLINE_TMP/wg-domain-router-merlin.tar.gz" -C "$ONLINE_TMP"
     SCRIPT_DIR="$ONLINE_TMP"
 fi
 
-echo "=== WG Bypass Asuswrt-Merlin Installer ==="
+echo "=== WG Domain Router Asuswrt-Merlin Installer ==="
 
-for req in wg-bypass userpage_wg_bypass.asp config.json; do
+for req in wg-domain-router userpage_wg_domain_router.asp config.json; do
     if [ ! -f "$SCRIPT_DIR/$req" ]; then
         echo "Error: Required file '$SCRIPT_DIR/$req' not found." >&2
         exit 1
@@ -47,12 +47,12 @@ fi
 [ -f "$ADDON_DIR/domains.txt" ] || { touch "$ADDON_DIR/domains.txt"; chmod 644 "$ADDON_DIR/domains.txt"; }
 [ -f "$ADDON_DIR/cidrs.txt" ] || { touch "$ADDON_DIR/cidrs.txt"; chmod 644 "$ADDON_DIR/cidrs.txt"; }
 
-cp "$SCRIPT_DIR/userpage_wg_bypass.asp" "$ADDON_DIR/userpage_wg_bypass.asp"
-chmod 644 "$ADDON_DIR/userpage_wg_bypass.asp"
+cp "$SCRIPT_DIR/userpage_wg_domain_router.asp" "$ADDON_DIR/userpage_wg_domain_router.asp"
+chmod 644 "$ADDON_DIR/userpage_wg_domain_router.asp"
 
-echo "Installing control script to /jffs/scripts/wg-bypass..."
-cp "$SCRIPT_DIR/wg-bypass" /jffs/scripts/wg-bypass
-chmod 755 /jffs/scripts/wg-bypass
+echo "Installing control script to /jffs/scripts/wg-domain-router..."
+cp "$SCRIPT_DIR/wg-domain-router" /jffs/scripts/wg-domain-router
+chmod 755 /jffs/scripts/wg-domain-router
 
 echo "Configuring boot and event hooks..."
 
@@ -77,30 +77,30 @@ add_hook() {
     [ "$added" -eq 1 ] && echo "Hooked $(basename "$file")." || true
 }
 
-add_hook "nat-start" "/jffs/scripts/wg-bypass start"
-add_hook "wgclient-start" "/jffs/scripts/wg-bypass start"
-add_hook "services-start" "/jffs/scripts/wg-bypass webui"
-add_hook "dnsmasq.postconf" '/jffs/scripts/wg-bypass dnsmasq_postconf "$1"'
+add_hook "nat-start" "/jffs/scripts/wg-domain-router start"
+add_hook "wgclient-start" "/jffs/scripts/wg-domain-router start"
+add_hook "services-start" "/jffs/scripts/wg-domain-router webui"
+add_hook "dnsmasq.postconf" '/jffs/scripts/wg-domain-router dnsmasq_postconf "$1"'
 
-# Order wg-bypass before zapret in firewall-start if zapret is present
+# Order wg-domain-router before zapret in firewall-start if zapret is present
 if [ ! -f /jffs/scripts/firewall-start ]; then
     echo "#!/bin/sh" > /jffs/scripts/firewall-start
     chmod 755 /jffs/scripts/firewall-start
 fi
-if ! grep -Fq "/jffs/scripts/wg-bypass start" /jffs/scripts/firewall-start; then
+if ! grep -Fq "/jffs/scripts/wg-domain-router start" /jffs/scripts/firewall-start; then
     if grep -Fq "/jffs/scripts/zapret start" /jffs/scripts/firewall-start; then
         awk '
         {
             if (!done && $0 ~ /\/jffs\/scripts\/zapret start/) {
-                print "/jffs/scripts/wg-bypass start"
+                print "/jffs/scripts/wg-domain-router start"
                 done = 1
             }
             print $0
-        }' /jffs/scripts/firewall-start > /tmp/wgb_fw.tmp && mv /tmp/wgb_fw.tmp /jffs/scripts/firewall-start
+        }' /jffs/scripts/firewall-start > /tmp/wgdr_fw.tmp && mv /tmp/wgdr_fw.tmp /jffs/scripts/firewall-start
         chmod 755 /jffs/scripts/firewall-start
-        echo "Inserted wg-bypass start before zapret start in firewall-start."
+        echo "Inserted wg-domain-router start before zapret start in firewall-start."
     else
-        add_hook "firewall-start" "/jffs/scripts/wg-bypass start"
+        add_hook "firewall-start" "/jffs/scripts/wg-domain-router start"
     fi
 fi
 
@@ -108,10 +108,10 @@ if [ ! -f /jffs/scripts/service-event ]; then
     echo "#!/bin/sh" > /jffs/scripts/service-event
     chmod 755 /jffs/scripts/service-event
 fi
-if ! grep -Fq "/jffs/scripts/wg-bypass" /jffs/scripts/service-event; then
+if ! grep -Fq "/jffs/scripts/wg-domain-router" /jffs/scripts/service-event; then
     ensure_trailing_newline /jffs/scripts/service-event
     cat <<'EOF' >> /jffs/scripts/service-event
-if echo "$2" | /bin/grep -q "wgbypass"; then { /jffs/scripts/wg-bypass service_event "$@" & }; fi # wg-bypass
+if echo "$2" | /bin/grep -q "wgdomainrouter"; then { /jffs/scripts/wg-domain-router service_event "$@" & }; fi # wg-domain-router
 EOF
     echo "Hooked service-event."
 fi
@@ -121,12 +121,12 @@ if [ ! -f /jffs/addons/amtm/personalscript.conf ]; then
     touch /jffs/addons/amtm/personalscript.conf
 fi
 sed -i '/^[[:space:]]*$/d' /jffs/addons/amtm/personalscript.conf 2>/dev/null || true
-if ! grep -Fqx "/jffs/scripts/wg-bypass" /jffs/addons/amtm/personalscript.conf; then
+if ! grep -Fqx "/jffs/scripts/wg-domain-router" /jffs/addons/amtm/personalscript.conf; then
     ensure_trailing_newline /jffs/addons/amtm/personalscript.conf
-    echo "/jffs/scripts/wg-bypass" >> /jffs/addons/amtm/personalscript.conf
-    echo "Added /jffs/scripts/wg-bypass to amtm personalscript.conf."
+    echo "/jffs/scripts/wg-domain-router" >> /jffs/addons/amtm/personalscript.conf
+    echo "Added /jffs/scripts/wg-domain-router to amtm personalscript.conf."
 else
-    echo "/jffs/scripts/wg-bypass already in amtm personalscript.conf."
+    echo "/jffs/scripts/wg-domain-router already in amtm personalscript.conf."
 fi
 chmod 644 /jffs/addons/amtm/personalscript.conf
 
@@ -138,9 +138,9 @@ if [ ! -f /jffs/addons/amtm/personal_script.mod ]; then
     fi
 fi
 
-echo "Injecting WebUI and applying WG Bypass rules..."
-/jffs/scripts/wg-bypass webui || echo "Warning: webui injection failed."
-/jffs/scripts/wg-bypass fix_perms || echo "Warning: permission hardening failed."
-/jffs/scripts/wg-bypass apply || echo "Warning: apply failed."
+echo "Injecting WebUI and applying WG Domain Router rules..."
+/jffs/scripts/wg-domain-router webui || echo "Warning: webui injection failed."
+/jffs/scripts/wg-domain-router fix_perms || echo "Warning: permission hardening failed."
+/jffs/scripts/wg-domain-router apply || echo "Warning: apply failed."
 
 echo "=== Installation complete ==="

@@ -8,7 +8,7 @@
 <meta http-equiv="Expires" content="-1">
 <link rel="shortcut icon" href="images/favicon.png">
 <link rel="icon" href="images/favicon.png">
-<title>VPN - WG Bypass (WireGuard Domain Split-Tunnel)</title>
+<title>VPN - WG Domain Router (WireGuard Domain Split-Tunnel)</title>
 <link rel="stylesheet" type="text/css" href="index_style.css">
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <script type="text/javascript" src="/js/jquery.js"></script>
@@ -19,14 +19,14 @@
 <script type="text/javascript" src="/help.js"></script>
 <script type="text/javascript" src="/client_function.js"></script>
 <script type="text/javascript" src="/validator.js"></script>
-<script type="text/javascript" src="/user/wg-bypass/config.js"></script>
+<script type="text/javascript" src="/user/wg-domain-router/config.js"></script>
 <script>
 var custom_settings = <% get_custom_settings(); %> || {};
 
-var fallbackConfig = window.wg_bypass_config || {
+var fallbackConfig = window.wg_domain_router_config || {
     enabled: "1",
     wg_iface: "wgc1",
-    ipset_name: "wg_bypass",
+    ipset_name: "wg_domain_router",
     fwmark: "0x1000",
     wgc_mss: "1280",
     extra_mss_iface: "",
@@ -86,7 +86,7 @@ function applyConfigToForm(cfg) {
 
 function loadStatus() {
     $.ajax({
-        url: "/user/wg-bypass/status.json",
+        url: "/user/wg-domain-router/status.json",
         cache: false,
         dataType: "json",
         success: function(st) {
@@ -114,7 +114,7 @@ function loadStatus() {
             $("#st_rule").html(st.rule_active === "1"
                 ? '<span style="color:#81C784;">ACTIVE</span>'
                 : '<span style="color:#E57373;">INACTIVE</span>');
-            $("#st_ipset").text((st.ipset_name || "wg_bypass") + ": " + (st.ipset_entries || "0") + " entries (" + (st.domain_count || "0") + " domains, " + (st.cidr_count || "0") + " CIDRs)");
+            $("#st_ipset").text((st.ipset_name || "wg_domain_router") + ": " + (st.ipset_entries || "0") + " entries (" + (st.domain_count || "0") + " domains, " + (st.cidr_count || "0") + " CIDRs)");
             $("#st_refresh").text(st.last_refresh || "never");
         },
         error: function() {
@@ -131,7 +131,7 @@ function initial() {
     loadStatus();
 
     $.ajax({
-        url: "/user/wg-bypass/config.json",
+        url: "/user/wg-domain-router/config.json",
         cache: false,
         dataType: "json",
         success: function(cfg) {
@@ -142,7 +142,7 @@ function initial() {
             updateApplyState();
         },
         error: function() {
-            if (window.wg_bypass_config) {
+            if (window.wg_domain_router_config) {
                 stateReady.config = true;
                 updateApplyState();
             } else {
@@ -152,7 +152,7 @@ function initial() {
     });
 
     $.ajax({
-        url: "/user/wg-bypass/domains.json",
+        url: "/user/wg-domain-router/domains.json",
         cache: false,
         dataType: "text",
         success: function(data) {
@@ -169,7 +169,7 @@ function initial() {
     });
 
     $.ajax({
-        url: "/user/wg-bypass/cidrs.json",
+        url: "/user/wg-domain-router/cidrs.json",
         cache: false,
         dataType: "text",
         success: function(data) {
@@ -286,7 +286,7 @@ function applyRule() {
 
     var domClear = "0";
     if (domItems.length === 0 && initialHadDomains) {
-        if (!confirm("The Bypass Domains list is empty. Are you sure you want to clear all bypass domains?")) {
+        if (!confirm("The Routed Domains list is empty. Are you sure you want to clear all routed domains?")) {
             return;
         }
         domClear = "1";
@@ -318,29 +318,29 @@ function applyRule() {
     }
 
     var post_settings = {
-        wgb_enabled: $("#ui_enabled").val(),
-        wgb_wg_iface: $("#ui_wg_iface").val(),
-        wgb_bypass_diversion: $("#ui_bypass_diversion").val(),
-        wgb_dns_intercept: $("#ui_dns_intercept").val(),
-        wgb_wgc_mss: String(wgcMss),
-        wgb_extra_mss_iface: extraIface,
-        wgb_extra_mss: String(extraMss),
-        wgb_ipset_timeout: String(ipsetTimeout),
-        wgb_dom_clear: domClear,
-        wgb_cidr_clear: cidrClear
+        wgdr_enabled: $("#ui_enabled").val(),
+        wgdr_wg_iface: $("#ui_wg_iface").val(),
+        wgdr_bypass_diversion: $("#ui_bypass_diversion").val(),
+        wgdr_dns_intercept: $("#ui_dns_intercept").val(),
+        wgdr_wgc_mss: String(wgcMss),
+        wgdr_extra_mss_iface: extraIface,
+        wgdr_extra_mss: String(extraMss),
+        wgdr_ipset_timeout: String(ipsetTimeout),
+        wgdr_dom_clear: domClear,
+        wgdr_cidr_clear: cidrClear
     };
 
-    if (chunkIntoSettings(post_settings, "wgb_dom", domItems) !== 0) {
-        alert("Bypass Domains list exceeds WebUI chunk capacity (max 10 x 2400 chars). Edit /jffs/addons/wg-bypass/domains.txt via SSH.");
+    if (chunkIntoSettings(post_settings, "wgdr_dom", domItems) !== 0) {
+        alert("Routed Domains list exceeds WebUI chunk capacity (max 10 x 2400 chars). Edit /jffs/addons/wg-domain-router/domains.txt via SSH.");
         return;
     }
-    if (chunkIntoSettings(post_settings, "wgb_cidr", cidrItems) !== 0) {
-        alert("Static CIDRs list exceeds WebUI chunk capacity (max 10 x 2400 chars). Edit /jffs/addons/wg-bypass/cidrs.txt via SSH.");
+    if (chunkIntoSettings(post_settings, "wgdr_cidr", cidrItems) !== 0) {
+        alert("Static CIDRs list exceeds WebUI chunk capacity (max 10 x 2400 chars). Edit /jffs/addons/wg-domain-router/cidrs.txt via SSH.");
         return;
     }
 
     document.getElementById("amng_custom").value = JSON.stringify(post_settings);
-    document.form.action_script.value = "start_wgbypass";
+    document.form.action_script.value = "start_wgdomainrouter";
     document.form.action_wait.value = "6";
     showLoading(6);
     document.form.submit();
@@ -348,7 +348,7 @@ function applyRule() {
 }
 
 function refreshIpsetNow() {
-    document.formScriptActions.action_script.value = "start_wgbypassrefresh";
+    document.formScriptActions.action_script.value = "start_wgdomainrouterrefresh";
     document.formScriptActions.action_wait.value = "5";
     showLoading(5);
     document.formScriptActions.submit();
@@ -370,7 +370,7 @@ function refreshIpsetNow() {
 <input type="hidden" name="action_mode" value="apply">
 <input type="hidden" name="action_wait" value="6">
 <input type="hidden" name="first_time" value="">
-<input type="hidden" name="action_script" value="start_wgbypass">
+<input type="hidden" name="action_script" value="start_wgdomainrouter">
 <input type="hidden" name="preferred_lang" id="preferred_lang" value="<% nvram_get("preferred_lang"); %>">
 <input type="hidden" name="firmver" value="<% nvram_get("firmver"); %>">
 <input type="hidden" name="amng_custom" id="amng_custom" value="">
@@ -391,7 +391,7 @@ function refreshIpsetNow() {
               <tr>
                 <td bgcolor="#4D595D" colspan="3" valign="top">
                   <div>&nbsp;</div>
-                  <div class="formfonttitle">VPN - WG Bypass (WireGuard Domain Split-Tunnel)</div>
+                  <div class="formfonttitle">VPN - WG Domain Router (WireGuard Domain Split-Tunnel)</div>
                   <div style="margin:10px 0 10px 5px;" class="splitLine"></div>
 
                   <div id="ui_load_warn" style="display:none; margin:8px 5px; padding:8px 12px; background:#5D2A2A; border:1px solid #C62828; color:#FFCDD2; font-size:12px;"></div>
@@ -435,12 +435,12 @@ function refreshIpsetNow() {
                   <table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
                     <thead>
                       <tr>
-                        <td colspan="2">WG Bypass Configuration</td>
+                        <td colspan="2">WG Domain Router Configuration</td>
                       </tr>
                     </thead>
 
                     <tr>
-                      <th width="30%">Enable WG Bypass</th>
+                      <th width="30%">Enable WG Domain Router</th>
                       <td>
                         <select id="ui_enabled" class="input_option">
                           <option value="1">Enabled</option>
@@ -463,7 +463,7 @@ function refreshIpsetNow() {
                     </tr>
 
                     <tr>
-                      <th>Bypass Domains <span id="dom_count_lbl" style="font-weight:normal; color:#B0C0C5;"></span><br/><small>(One domain per line; <code>www.</code> is preserved)</small></th>
+                      <th>Routed Domains <span id="dom_count_lbl" style="font-weight:normal; color:#B0C0C5;"></span><br/><small>(One domain per line; <code>www.</code> is preserved)</small></th>
                       <td>
                         <textarea id="ui_domains_txt" class="input_text_table" rows="12" onkeyup="updateLineCounts();" onchange="updateLineCounts();" style="width:98%; font-family:monospace; background-color:#2F3A3E; color:#FFF; border:1px solid #566D7E;"></textarea>
                       </td>
@@ -547,7 +547,7 @@ function refreshIpsetNow() {
 <input type="hidden" name="current_page" value="%%USER_ASP%%">
 <input type="hidden" name="next_page" value="%%USER_ASP%%">
 <input type="hidden" name="action_mode" value="apply">
-<input type="hidden" name="action_script" value="start_wgbypassrefresh">
+<input type="hidden" name="action_script" value="start_wgdomainrouterrefresh">
 <input type="hidden" name="action_wait" value="5">
 </form>
 

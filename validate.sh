@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Generic, non-disruptive live verification suite for wg-domain-bypass-asuswrt.
+# Generic, non-disruptive live verification suite for wg-domain-router-asuswrt.
 # Set ROUTER_SSH (e.g. "router") or ROUTER_IP / ROUTER_PORT / ROUTER_USER.
 
 if [ -n "${ROUTER_SSH:-}" ]; then
@@ -19,42 +19,42 @@ NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1"; exit 1; }
 
-echo "=== WG Bypass E2E Verification Suite ==="
+echo "=== WG Domain Router E2E Verification Suite ==="
 
 # 1. Connectivity & syntax checks
 $SSH_CMD 'uname -m' >/dev/null 2>&1 || fail "SSH connectivity failed"
 pass "SSH connected"
 
-$SSH_CMD 'sh -n /jffs/scripts/wg-bypass' || fail "sh -n syntax check failed"
+$SSH_CMD 'sh -n /jffs/scripts/wg-domain-router' || fail "sh -n syntax check failed"
 pass "POSIX sh syntax check passed"
 
 # 2. Files and permissions
 $SSH_CMD '
-test -x /jffs/scripts/wg-bypass &&
-test -f /jffs/addons/wg-bypass/config.json &&
-test -f /jffs/addons/wg-bypass/domains.txt &&
-test -f /jffs/addons/wg-bypass/cidrs.txt &&
-test -s /jffs/addons/wg-bypass/userpage_wg_bypass.asp
+test -x /jffs/scripts/wg-domain-router &&
+test -f /jffs/addons/wg-domain-router/config.json &&
+test -f /jffs/addons/wg-domain-router/domains.txt &&
+test -f /jffs/addons/wg-domain-router/cidrs.txt &&
+test -s /jffs/addons/wg-domain-router/userpage_wg_domain_router.asp
 ' || fail "Core addon files missing"
 pass "Addon files and permissions present"
 
 # 3. Boot/event hooks, amtm, and cron
 $SSH_CMD '
-grep -Fq "/jffs/scripts/wg-bypass start" /jffs/scripts/nat-start &&
-grep -Fq "/jffs/scripts/wg-bypass start" /jffs/scripts/firewall-start &&
-grep -Fq "/jffs/scripts/wg-bypass start" /jffs/scripts/wgclient-start &&
-grep -Fq "/jffs/scripts/wg-bypass webui" /jffs/scripts/services-start &&
-grep -Fq "/jffs/scripts/wg-bypass dnsmasq_postconf" /jffs/scripts/dnsmasq.postconf &&
-grep -Fq "/jffs/scripts/wg-bypass service_event" /jffs/scripts/service-event &&
-grep -Fqx "/jffs/scripts/wg-bypass" /jffs/addons/amtm/personalscript.conf &&
-/usr/sbin/cru l | grep -Fq "/jffs/scripts/wg-bypass refresh #WG_Bypass_IPSet#"
+grep -Fq "/jffs/scripts/wg-domain-router start" /jffs/scripts/nat-start &&
+grep -Fq "/jffs/scripts/wg-domain-router start" /jffs/scripts/firewall-start &&
+grep -Fq "/jffs/scripts/wg-domain-router start" /jffs/scripts/wgclient-start &&
+grep -Fq "/jffs/scripts/wg-domain-router webui" /jffs/scripts/services-start &&
+grep -Fq "/jffs/scripts/wg-domain-router dnsmasq_postconf" /jffs/scripts/dnsmasq.postconf &&
+grep -Fq "/jffs/scripts/wg-domain-router service_event" /jffs/scripts/service-event &&
+grep -Fqx "/jffs/scripts/wg-domain-router" /jffs/addons/amtm/personalscript.conf &&
+/usr/sbin/cru l | grep -Fq "/jffs/scripts/wg-domain-router refresh #WG_Domain_Router_IPSet#"
 ' || fail "Hooks, amtm entry, or hourly cron missing"
 pass "Hooks, amtm personal script entry, and hourly cron registered"
 
 # 4. Dynamic kernel/iptables/ipset/routing checks from config.json
 $SSH_CMD '
 set -e
-cfg=/jffs/addons/wg-bypass/config.json
+cfg=/jffs/addons/wg-domain-router/config.json
 enabled=$(jq -r ".enabled" "$cfg")
 wg_iface=$(jq -r ".wg_iface" "$cfg")
 ipset_name=$(jq -r ".ipset_name" "$cfg")
@@ -91,30 +91,30 @@ pass "Active kernel rules, ipset, MSS clamping, and policy route verified"
 # 5. WebUI idempotency, menuTree.js mount, and JSON cache checks
 $SSH_CMD '
 set -e
-/jffs/scripts/wg-bypass webui >/dev/null
-/jffs/scripts/wg-bypass webui >/dev/null
+/jffs/scripts/wg-domain-router webui >/dev/null
+/jffs/scripts/wg-domain-router webui >/dev/null
 test "$(mount | grep -c "/www/require/modules/menuTree.js")" -eq 1
-test "$(grep -c "tabName: \"WG Bypass\"" /www/require/modules/menuTree.js)" -eq 1
-slot=$(grep -lx "WG Bypass" /tmp/var/wwwext/user*.title | head -n1 | sed "s/\.title$/.asp/")
+test "$(grep -c "tabName: \"WG Domain Router\"" /www/require/modules/menuTree.js)" -eq 1
+slot=$(grep -lx "WG Domain Router" /tmp/var/wwwext/user*.title | head -n1 | sed "s/\.title$/.asp/")
 test -n "$slot" && test -s "$slot"
-test -s /tmp/var/wwwext/wg-bypass/config.js
-test -s /tmp/var/wwwext/wg-bypass/config.json
-test -s /tmp/var/wwwext/wg-bypass/status.json
-test -L /tmp/var/wwwext/wg-bypass/domains.json
-test -L /tmp/var/wwwext/wg-bypass/cidrs.json
-jq -e ".enabled == \"1\"" /tmp/var/wwwext/wg-bypass/config.json >/dev/null
-jq -e ".rule_active == \"1\"" /tmp/var/wwwext/wg-bypass/status.json >/dev/null
+test -s /tmp/var/wwwext/wg-domain-router/config.js
+test -s /tmp/var/wwwext/wg-domain-router/config.json
+test -s /tmp/var/wwwext/wg-domain-router/status.json
+test -L /tmp/var/wwwext/wg-domain-router/domains.json
+test -L /tmp/var/wwwext/wg-domain-router/cidrs.json
+jq -e ".enabled == \"1\"" /tmp/var/wwwext/wg-domain-router/config.json >/dev/null
+jq -e ".rule_active == \"1\"" /tmp/var/wwwext/wg-domain-router/status.json >/dev/null
 ' || fail "WebUI mount, menuTree.js, or JSON cache check failed"
 pass "WebUI tab idempotently mounted under VPN and JSON caches valid"
 
 # 6. Safe additive WebUI service_event chunked round-trip test
 $SSH_CMD '
 set -e
-orig_dom_md5=$(md5sum /jffs/addons/wg-bypass/domains.txt | awk "{print \$1}")
-orig_cidr_md5=$(md5sum /jffs/addons/wg-bypass/cidrs.txt | awk "{print \$1}")
-other_before=$(grep -v "^wgb_" /jffs/addons/custom_settings.txt 2>/dev/null | sort || true)
+orig_dom_md5=$(md5sum /jffs/addons/wg-domain-router/domains.txt | awk "{print \$1}")
+orig_cidr_md5=$(md5sum /jffs/addons/wg-domain-router/cidrs.txt | awk "{print \$1}")
+other_before=$(grep -v "^wgdr_" /jffs/addons/custom_settings.txt 2>/dev/null | sort || true)
 
-cfg=/jffs/addons/wg-bypass/config.json
+cfg=/jffs/addons/wg-domain-router/config.json
 enabled=$(jq -r ".enabled" "$cfg")
 wg_iface=$(jq -r ".wg_iface" "$cfg")
 wgc_mss=$(jq -r ".wgc_mss" "$cfg")
@@ -125,47 +125,47 @@ dns_int=$(jq -r ".dns_intercept" "$cfg")
 byp_div=$(jq -r ".bypass_diversion" "$cfg")
 ipset_name=$(jq -r ".ipset_name" "$cfg")
 
-dom_cnt=$(grep -c -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/domains.txt || true)
+dom_cnt=$(grep -c -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/domains.txt || true)
 dom0=""
 dom1="example.com"
 if [ "${dom_cnt:-0}" -gt 1 ]; then
     half=$((dom_cnt / 2))
-    dom0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/domains.txt | sed -n "1,${half}p" | tr "\n" "," | sed "s/,$//")
-    dom1=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/domains.txt | sed -n "$((half + 1)),\$p" | tr "\n" "," | sed "s/,$//")
+    dom0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/domains.txt | sed -n "1,${half}p" | tr "\n" "," | sed "s/,$//")
+    dom1=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/domains.txt | sed -n "$((half + 1)),\$p" | tr "\n" "," | sed "s/,$//")
     dom1="${dom1},example.com"
 elif [ "${dom_cnt:-0}" -eq 1 ]; then
-    dom0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/domains.txt | tr "\n" "," | sed "s/,$//")
+    dom0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/domains.txt | tr "\n" "," | sed "s/,$//")
 fi
-cidr0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/cidrs.txt | tr "\n" "," | sed "s/,$//")
+cidr0=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/cidrs.txt | tr "\n" "," | sed "s/,$//")
 
 cat <<EOF >> /jffs/addons/custom_settings.txt
-wgb_enabled $enabled
-wgb_wg_iface $wg_iface
-wgb_bypass_diversion $byp_div
-wgb_dns_intercept $dns_int
-wgb_wgc_mss $wgc_mss
-wgb_extra_mss_iface $extra_iface
-wgb_extra_mss $extra_mss
-wgb_ipset_timeout $ipset_timeout
-wgb_dom_clear 0
-wgb_cidr_clear 0
-wgb_dom_0 $dom0
-wgb_dom_1 $dom1
-wgb_cidr_0 $cidr0
+wgdr_enabled $enabled
+wgdr_wg_iface $wg_iface
+wgdr_bypass_diversion $byp_div
+wgdr_dns_intercept $dns_int
+wgdr_wgc_mss $wgc_mss
+wgdr_extra_mss_iface $extra_iface
+wgdr_extra_mss $extra_mss
+wgdr_ipset_timeout $ipset_timeout
+wgdr_dom_clear 0
+wgdr_cidr_clear 0
+wgdr_dom_0 $dom0
+wgdr_dom_1 $dom1
+wgdr_cidr_0 $cidr0
 EOF
 
-/jffs/scripts/wg-bypass service_event start wgbypass >/dev/null
+/jffs/scripts/wg-domain-router service_event start wgdomainrouter >/dev/null
 
-grep -Fqx "example.com" /jffs/addons/wg-bypass/domains.txt
+grep -Fqx "example.com" /jffs/addons/wg-domain-router/domains.txt
 grep -Eq "^ipset=.*example\.com.*/${ipset_name}$" /etc/dnsmasq.conf
-! grep -q "^wgb_" /jffs/addons/custom_settings.txt
-other_after=$(grep -v "^wgb_" /jffs/addons/custom_settings.txt 2>/dev/null | sort || true)
+! grep -q "^wgdr_" /jffs/addons/custom_settings.txt
+other_after=$(grep -v "^wgdr_" /jffs/addons/custom_settings.txt 2>/dev/null | sort || true)
 test "$other_before" = "$other_after"
 
-/jffs/scripts/wg-bypass rm-domain example.com >/dev/null
-! grep -Fqx "example.com" /jffs/addons/wg-bypass/domains.txt
-new_dom_md5=$(md5sum /jffs/addons/wg-bypass/domains.txt | awk "{print \$1}")
-new_cidr_md5=$(md5sum /jffs/addons/wg-bypass/cidrs.txt | awk "{print \$1}")
+/jffs/scripts/wg-domain-router rm-domain example.com >/dev/null
+! grep -Fqx "example.com" /jffs/addons/wg-domain-router/domains.txt
+new_dom_md5=$(md5sum /jffs/addons/wg-domain-router/domains.txt | awk "{print \$1}")
+new_cidr_md5=$(md5sum /jffs/addons/wg-domain-router/cidrs.txt | awk "{print \$1}")
 test "$orig_dom_md5" = "$new_dom_md5"
 test "$orig_cidr_md5" = "$new_cidr_md5"
 ' || fail "Chunked service_event round-trip test failed"
@@ -174,18 +174,18 @@ pass "Chunked WebUI service_event round-trip & custom_settings preservation pass
 # 7. Safe RFC 5737 CIDR add/rm, refresh event, test, and status
 $SSH_CMD '
 set -e
-ipset_name=$(jq -r ".ipset_name" /jffs/addons/wg-bypass/config.json)
-/jffs/scripts/wg-bypass add-cidr 203.0.113.42/32 >/dev/null
+ipset_name=$(jq -r ".ipset_name" /jffs/addons/wg-domain-router/config.json)
+/jffs/scripts/wg-domain-router add-cidr 203.0.113.42/32 >/dev/null
 ipset test "$ipset_name" 203.0.113.42 >/dev/null 2>&1
-/jffs/scripts/wg-bypass rm-cidr 203.0.113.42/32 >/dev/null
+/jffs/scripts/wg-domain-router rm-cidr 203.0.113.42/32 >/dev/null
 ! ipset test "$ipset_name" 203.0.113.42 >/dev/null 2>&1
-/jffs/scripts/wg-bypass service_event start wgbypassrefresh >/dev/null
-first_dom=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-bypass/domains.txt | head -n1 || true)
+/jffs/scripts/wg-domain-router service_event start wgdomainrouterrefresh >/dev/null
+first_dom=$(grep -v "^[[:space:]]*\(#\|$\)" /jffs/addons/wg-domain-router/domains.txt | head -n1 || true)
 if [ -n "$first_dom" ]; then
-    /jffs/scripts/wg-bypass test "$first_dom" | grep -q "domains.txt : MATCH ($first_dom)"
+    /jffs/scripts/wg-domain-router test "$first_dom" | grep -q "domains.txt : MATCH ($first_dom)"
 fi
-/jffs/scripts/wg-bypass status | grep -q "Policy Rule   : ACTIVE"
+/jffs/scripts/wg-domain-router status | grep -q "Policy Rule   : ACTIVE"
 ' || fail "CIDR add/rm, refresh event, or CLI test/status failed"
 pass "CLI add-cidr/rm-cidr, service_event refresh, test, and status passed"
 
-echo -e "\n${GREEN}ALL WG BYPASS CHECKS PASSED!${NC}"
+echo -e "\n${GREEN}ALL WG DOMAIN ROUTER CHECKS PASSED!${NC}"
