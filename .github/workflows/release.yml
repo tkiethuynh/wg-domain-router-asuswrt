@@ -1,0 +1,33 @@
+name: Release WG Bypass Asuswrt-Merlin Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Package Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package Release
+        run: |
+          mkdir -p wg-bypass-merlin
+          cp install.sh wg-bypass userpage_wg_bypass.asp config.json LICENSE README.md wg-bypass-merlin/
+          chmod +x wg-bypass-merlin/install.sh wg-bypass-merlin/wg-bypass
+          tar -czf wg-bypass-merlin.tar.gz -C wg-bypass-merlin .
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            wg-bypass-merlin.tar.gz
+            install.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

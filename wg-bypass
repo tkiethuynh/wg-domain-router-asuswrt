@@ -1,0 +1,1325 @@
+#!/bin/sh
+
+# WG Bypass Control Script for Asuswrt-Merlin
+# Domain & CIDR WireGuard split-tunnel manager with amtm menu, CLI, and WebUI
+# Target installation path: /jffs/scripts/wg-bypass
+
+ADDON_DIR="/jffs/addons/wg-bypass"
+CONFIG_FILE="$ADDON_DIR/config.json"
+DOMAINS_FILE="$ADDON_DIR/domains.txt"
+CIDRS_FILE="$ADDON_DIR/cidrs.txt"
+WEBUI_ASP_SRC="$ADDON_DIR/userpage_wg_bypass.asp"
+WWWEXT_DIR="/tmp/var/wwwext/wg-bypass"
+PID_DIR="/tmp/var/run"
+STOP_FLAG="$PID_DIR/wg_bypass_stopped"
+DNSMASQ_STATE_FILE="/tmp/wg_bypass_dnsmasq.state"
+LAST_REFRESH_FILE="/tmp/wg_bypass_last_refresh"
+LOCK_FILE="/tmp/wg-bypass.lock"
+LOCK_FD="387"
+WEBUI_LOCK_FILE="/tmp/addonwebui.lock"
+WEBUI_LOCK_FD="388"
+CUSTOM_SETTINGS_FILE="/jffs/addons/custom_settings.txt"
+CRON_TAG="WG_Bypass_IPSet"
+TAB_NAME="WG Bypass"
+
+get_json_val() {
+    local key="$1"
+    local file="$2"
+    [ -f "$file" ] || return 0
+    awk -v k="$key" '{
+        s = $0
+        pat = "\"" k "\"[[:space:]]*:[[:space:]]*\""
+        if (match(s, pat)) {
+            s = substr(s, RSTART + RLENGTH)
+            out = ""
+            while (length(s) > 0) {
+                c = substr(s, 1, 1)
+                if (c == "\\") {
+                    out = out substr(s, 2, 1)
+                    s = substr(s, 3)
+                } else if (c == "\"") {
+                    print out
+                    exit
+                } else {
+                    out = out c
+                    s = substr(s, 2)
+                }
+            }
+        }
+    }' "$file"
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+}
+
+log_msg() {
+    echo "$1"
+    logger -t wg-bypass "$1" 2>/dev/null || true
+}
+
+log_err() {
+    echo "$1" >&2
+    logger -t wg-bypass "$1" 2>/dev/null || true
+}
+
+count_entries() {
+    local file="$1"
+    [ -f "$file" ] || { echo 0; return; }
+    local count
+    count=$(grep -c -v '^[[:space:]]*\(#\|$\)' "$file" 2>/dev/null || true)
+    echo "${count:-0}"
+}
+
+is_valid_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_valid_wg_iface() {
+    case "$1" in
+        wgc1|wgc2|wgc3|wgc4|wgc5) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_valid_iface_name() {
+    [ -z "$1" ] && return 0
+    echo "$1" | grep -Eq '^[a-zA-Z0-9_.:-]{1,15}$'
+}
+
+is_valid_fwmark() {
+    echo "$1" | grep -Eq '^0x[0-9a-fA-F]{1,8}$'
+}
+
+is_valid_ipset_name() {
+    echo "$1" | grep -Eq '^[a-zA-Z0-9_.-]{1,31}$'
+}
+
+is_valid_cidr() {
+    printf '%s' "$1" | awk '
+    /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(\/[0-9]{1,2})?$/ {
+        n = split($0, parts, "/")
+        if (n == 2) {
+            mask = parts[2] + 0
+            if (parts[2] !~ /^[0-9]+$/ || mask < 0 || mask > 32) exit 1
+        }
+        m = split(parts[1], oct, ".")
+        if (m != 4) exit 1
+        for (i = 1; i <= 4; i++) {
+            val = oct[i] + 0
+            if (oct[i] !~ /^[0-9]+$/ || val < 0 || val > 255) exit 1
+        }
+        exit 0
+    }
+    { exit 1 }'
+}
+
+# Normalize domain input while preserving www. (so www.example.com can be routed separately from apex)
+normalize_domain() {
+    local d
+    d=$(printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$d" in
+        ""|\#*) return 1 ;;
+    esac
+    d=$(printf '%s' "$d" | sed 's|^[a-zA-Z][a-zA-Z0-9+.-]*://||')
+    d="${d%%/*}"
+    d="${d%%\?*}"
+    d="${d%%#*}"
+    d="${d%%:*}"
+    d=$(printf '%s' "$d" | tr 'A-Z' 'a-z' | sed 's/^[[:space:].]*//; s/[[:space:].]*$//')
+    [ -n "$d" ] || return 1
+    case "$d" in
+        *..*) return 1 ;;
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$d" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' || return 1
+    printf '%s\n' "$d"
+}
+
+ensure_default_files() {
+    mkdir -p "$ADDON_DIR" "$PID_DIR"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        cat <<'EOF' > "$CONFIG_FILE"
+{
+  "enabled": "1",
+  "wg_iface": "wgc1",
+  "ipset_name": "wg_bypass",
+  "fwmark": "0x1000",
+  "wgc_mss": "1280",
+  "extra_mss_iface": "",
+  "extra_mss": "0",
+  "ipset_timeout": "86400",
+  "dns_intercept": "1",
+  "bypass_diversion": "1"
+}
+EOF
+    fi
+    [ -f "$DOMAINS_FILE" ] || touch "$DOMAINS_FILE"
+    [ -f "$CIDRS_FILE" ] || touch "$CIDRS_FILE"
+}
+
+load_config() {
+    ensure_default_files
+    CFG_ENABLED=$(get_json_val "enabled" "$CONFIG_FILE")
+    CFG_WG_IFACE=$(get_json_val "wg_iface" "$CONFIG_FILE")
+    CFG_IPSET_NAME=$(get_json_val "ipset_name" "$CONFIG_FILE")
+    CFG_FWMARK=$(get_json_val "fwmark" "$CONFIG_FILE")
+    CFG_WGC_MSS=$(get_json_val "wgc_mss" "$CONFIG_FILE")
+    CFG_EXTRA_MSS_IFACE=$(get_json_val "extra_mss_iface" "$CONFIG_FILE")
+    CFG_EXTRA_MSS=$(get_json_val "extra_mss" "$CONFIG_FILE")
+    CFG_IPSET_TIMEOUT=$(get_json_val "ipset_timeout" "$CONFIG_FILE")
+    CFG_DNS_INTERCEPT=$(get_json_val "dns_intercept" "$CONFIG_FILE")
+    CFG_BYPASS_DIVERSION=$(get_json_val "bypass_diversion" "$CONFIG_FILE")
+
+    [ -n "$CFG_ENABLED" ] || CFG_ENABLED="1"
+    is_valid_wg_iface "$CFG_WG_IFACE" || CFG_WG_IFACE="wgc1"
+    is_valid_ipset_name "$CFG_IPSET_NAME" || CFG_IPSET_NAME="wg_bypass"
+    is_valid_fwmark "$CFG_FWMARK" || CFG_FWMARK="0x1000"
+    is_valid_uint "$CFG_WGC_MSS" || CFG_WGC_MSS="1280"
+    is_valid_iface_name "$CFG_EXTRA_MSS_IFACE" || CFG_EXTRA_MSS_IFACE=""
+    is_valid_uint "$CFG_EXTRA_MSS" || CFG_EXTRA_MSS="0"
+    is_valid_uint "$CFG_IPSET_TIMEOUT" || CFG_IPSET_TIMEOUT="86400"
+    [ -n "$CFG_DNS_INTERCEPT" ] || CFG_DNS_INTERCEPT="1"
+    [ -n "$CFG_BYPASS_DIVERSION" ] || CFG_BYPASS_DIVERSION="1"
+}
+
+write_config() {
+    cat <<EOF > "$CONFIG_FILE"
+{
+  "enabled": "$(json_escape "$CFG_ENABLED")",
+  "wg_iface": "$(json_escape "$CFG_WG_IFACE")",
+  "ipset_name": "$(json_escape "$CFG_IPSET_NAME")",
+  "fwmark": "$(json_escape "$CFG_FWMARK")",
+  "wgc_mss": "$(json_escape "$CFG_WGC_MSS")",
+  "extra_mss_iface": "$(json_escape "$CFG_EXTRA_MSS_IFACE")",
+  "extra_mss": "$(json_escape "$CFG_EXTRA_MSS")",
+  "ipset_timeout": "$(json_escape "$CFG_IPSET_TIMEOUT")",
+  "dns_intercept": "$(json_escape "$CFG_DNS_INTERCEPT")",
+  "bypass_diversion": "$(json_escape "$CFG_BYPASS_DIVERSION")"
+}
+EOF
+}
+
+with_lock() {
+    eval "exec $LOCK_FD>\"$LOCK_FILE\""
+    flock -x "$LOCK_FD"
+    "$@"
+    local rc=$?
+    flock -u "$LOCK_FD"
+    eval "exec $LOCK_FD>&-"
+    return $rc
+}
+
+fix_perms() {
+    chmod 755 "$ADDON_DIR" "$WWWEXT_DIR" 2>/dev/null || true
+    chmod 755 /jffs/scripts/wg-bypass 2>/dev/null || true
+    chmod 644 "$ADDON_DIR"/* "$WWWEXT_DIR"/* 2>/dev/null || true
+    [ -f "$CUSTOM_SETTINGS_FILE" ] && chmod 644 "$CUSTOM_SETTINGS_FILE" 2>/dev/null || true
+    echo "Permissions hardened."
+}
+
+ensure_ipset_exists() {
+    if [ "$CFG_IPSET_TIMEOUT" -gt 0 ] 2>/dev/null; then
+        ipset -N "$CFG_IPSET_NAME" hash:net timeout "$CFG_IPSET_TIMEOUT" 2>/dev/null || true
+    else
+        ipset -N "$CFG_IPSET_NAME" hash:net 2>/dev/null || true
+    fi
+}
+
+ensure_extra_mss() {
+    if [ -n "$CFG_EXTRA_MSS_IFACE" ] && [ "$CFG_EXTRA_MSS" -gt 0 ] 2>/dev/null; then
+        local extra_mss_min=$((CFG_EXTRA_MSS + 1))
+        iptables -t mangle -C POSTROUTING -o "$CFG_EXTRA_MSS_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_mss_min}:65535" -j TCPMSS --set-mss "$CFG_EXTRA_MSS" 2>/dev/null || \
+            iptables -t mangle -I POSTROUTING 1 -o "$CFG_EXTRA_MSS_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_mss_min}:65535" -j TCPMSS --set-mss "$CFG_EXTRA_MSS"
+        iptables -t mangle -C FORWARD -i "$CFG_EXTRA_MSS_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_mss_min}:65535" -j TCPMSS --set-mss "$CFG_EXTRA_MSS" 2>/dev/null || \
+            iptables -t mangle -I FORWARD 1 -i "$CFG_EXTRA_MSS_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_mss_min}:65535" -j TCPMSS --set-mss "$CFG_EXTRA_MSS"
+    fi
+}
+
+ensure_dns_intercept() {
+    if [ "$CFG_DNS_INTERCEPT" = "1" ]; then
+        iptables -t nat -C PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || \
+            iptables -t nat -I PREROUTING 1 -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53
+        iptables -t nat -C PREROUTING -i br0 -p tcp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || \
+            iptables -t nat -I PREROUTING 1 -i br0 -p tcp --dport 53 -j REDIRECT --to-ports 53
+    fi
+}
+
+populate_static_cidrs() {
+    load_config
+    ensure_ipset_exists
+    [ -f "$CIDRS_FILE" ] || return 0
+    local line entry
+    while IFS= read -r line || [ -n "$line" ]; do
+        entry=$(printf '%s' "$line" | tr -d '\r' | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+        [ -n "$entry" ] || continue
+        if is_valid_cidr "$entry"; then
+            if [ "$CFG_IPSET_TIMEOUT" -gt 0 ] 2>/dev/null; then
+                ipset -exist add "$CFG_IPSET_NAME" "$entry" timeout 0 2>/dev/null || true
+            else
+                ipset -exist add "$CFG_IPSET_NAME" "$entry" 2>/dev/null || true
+            fi
+        fi
+    done < "$CIDRS_FILE"
+}
+
+get_desired_dnsmasq_state() {
+    local dom_count
+    dom_count=$(count_entries "$DOMAINS_FILE")
+    if [ "$CFG_ENABLED" = "1" ] && [ ! -f "$STOP_FLAG" ] && [ "$dom_count" -gt 0 ] 2>/dev/null; then
+        local md5
+        md5=$(md5sum "$DOMAINS_FILE" 2>/dev/null | awk '{print $1}')
+        echo "1:${CFG_BYPASS_DIVERSION}:${CFG_IPSET_NAME}:${md5}"
+    else
+        echo "${CFG_ENABLED:-0}:0:none"
+    fi
+}
+
+dnsmasq_postconf() {
+    local conf="$1"
+    [ -n "$conf" ] && [ -f "$conf" ] || return 0
+    load_config
+    local dom_count
+    dom_count=$(count_entries "$DOMAINS_FILE")
+
+    if [ "$CFG_ENABLED" = "1" ] && [ ! -f "$STOP_FLAG" ] && [ "$dom_count" -gt 0 ] 2>/dev/null; then
+        ensure_ipset_exists
+        awk -v ipset_name="$CFG_IPSET_NAME" -v bypass_div="$CFG_BYPASS_DIVERSION" '
+        NF && $1 !~ /^#/ {
+            d = $1
+            gsub(/\r/, "", d)
+            gsub(/^[[:space:].]+|[[:space:].]+$/, "", d)
+            d = tolower(d)
+            if (d == "" || d !~ /\./) next
+            buf = buf "/" d
+            c++
+            if (c == 8) {
+                if (bypass_div == "1") print "server=" buf "/#"
+                print "ipset=" buf "/" ipset_name
+                buf = ""
+                c = 0
+            }
+        }
+        END {
+            if (c > 0) {
+                if (bypass_div == "1") print "server=" buf "/#"
+                print "ipset=" buf "/" ipset_name
+            }
+        }' "$DOMAINS_FILE" >> "$conf"
+    fi
+    get_desired_dnsmasq_state > "$DNSMASQ_STATE_FILE"
+}
+
+get_webui_slot() {
+    local f
+    for f in /tmp/var/wwwext/user*.title; do
+        [ -f "$f" ] || continue
+        if [ "$(cat "$f" 2>/dev/null)" = "$TAB_NAME" ]; then
+            basename "${f%.title}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_status_json() {
+    load_config
+    mkdir -p "$WWWEXT_DIR"
+    local wg_up="0" wg_ip="" wg_mtu="" wg_desc="" rule_active="0" ipset_entries="0"
+    local dom_count cidr_count last_refresh="" webui_slot="" stopped="0"
+
+    if ip link show "$CFG_WG_IFACE" 2>/dev/null | grep -q "UP"; then
+        wg_up="1"
+    fi
+    wg_ip=$(ip -4 addr show "$CFG_WG_IFACE" 2>/dev/null | awk '/inet / {print $2; exit}')
+    wg_mtu=$(ip link show "$CFG_WG_IFACE" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}')
+    wg_desc=$(nvram get "${CFG_WG_IFACE}_desc" 2>/dev/null)
+
+    if ip rule show 2>/dev/null | grep -qE "fwmark ${CFG_FWMARK}/${CFG_FWMARK} lookup ${CFG_WG_IFACE}([[:space:]]|$)"; then
+        rule_active="1"
+    fi
+    ipset_entries=$(ipset list "$CFG_IPSET_NAME" 2>/dev/null | grep -c '^[0-9]' || true)
+    [ -n "$ipset_entries" ] || ipset_entries="0"
+
+    dom_count=$(count_entries "$DOMAINS_FILE")
+    cidr_count=$(count_entries "$CIDRS_FILE")
+    [ -f "$LAST_REFRESH_FILE" ] && last_refresh=$(cat "$LAST_REFRESH_FILE" 2>/dev/null)
+    webui_slot=$(get_webui_slot 2>/dev/null || true)
+    [ -f "$STOP_FLAG" ] && stopped="1"
+
+    cat <<EOF > "$WWWEXT_DIR/status.json.tmp"
+{
+  "enabled": "$(json_escape "$CFG_ENABLED")",
+  "stopped": "$(json_escape "$stopped")",
+  "wg_iface": "$(json_escape "$CFG_WG_IFACE")",
+  "wg_up": "$(json_escape "$wg_up")",
+  "wg_ip": "$(json_escape "$wg_ip")",
+  "wg_mtu": "$(json_escape "$wg_mtu")",
+  "wg_desc": "$(json_escape "$wg_desc")",
+  "rule_active": "$(json_escape "$rule_active")",
+  "ipset_name": "$(json_escape "$CFG_IPSET_NAME")",
+  "ipset_entries": "$(json_escape "$ipset_entries")",
+  "domain_count": "$(json_escape "$dom_count")",
+  "cidr_count": "$(json_escape "$cidr_count")",
+  "last_refresh": "$(json_escape "$last_refresh")",
+  "webui_slot": "$(json_escape "$webui_slot")"
+}
+EOF
+    mv "$WWWEXT_DIR/status.json.tmp" "$WWWEXT_DIR/status.json"
+    chmod 644 "$WWWEXT_DIR/status.json" 2>/dev/null || true
+}
+
+sync_webui_cache() {
+    load_config
+    mkdir -p "$WWWEXT_DIR"
+    {
+        echo -n "var wg_bypass_config = "
+        cat "$CONFIG_FILE"
+        echo ";"
+    } > "$WWWEXT_DIR/config.js.tmp" && mv "$WWWEXT_DIR/config.js.tmp" "$WWWEXT_DIR/config.js"
+    cp -f "$CONFIG_FILE" "$WWWEXT_DIR/config.json.tmp" && mv "$WWWEXT_DIR/config.json.tmp" "$WWWEXT_DIR/config.json"
+
+    rm -f "$WWWEXT_DIR/domains.json" "$WWWEXT_DIR/cidrs.json"
+    ln -sf "$DOMAINS_FILE" "$WWWEXT_DIR/domains.json"
+    ln -sf "$CIDRS_FILE" "$WWWEXT_DIR/cidrs.json"
+    write_status_json
+    chmod 755 "$WWWEXT_DIR" 2>/dev/null || true
+    chmod 644 "$WWWEXT_DIR/config.js" "$WWWEXT_DIR/config.json" "$WWWEXT_DIR/status.json" 2>/dev/null || true
+}
+
+refresh_ipset() {
+    load_config
+    ensure_ipset_exists
+    populate_static_cidrs
+
+    if [ -s "$DOMAINS_FILE" ]; then
+        local n=0 d
+        while IFS= read -r d || [ -n "$d" ]; do
+            d=$(printf '%s' "$d" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            case "$d" in ""|\#*) continue ;; esac
+            nslookup "$d" 127.0.0.1 >/dev/null 2>&1 &
+            n=$((n + 1))
+            case "$d" in
+                www.*|*.*.*) ;;
+                *)
+                    nslookup "www.$d" 127.0.0.1 >/dev/null 2>&1 &
+                    n=$((n + 1))
+                    ;;
+            esac
+            if [ "$n" -ge 8 ]; then
+                wait
+                n=0
+            fi
+        done < "$DOMAINS_FILE"
+        wait
+    fi
+
+    populate_static_cidrs
+    date '+%Y-%m-%d %H:%M:%S' > "$LAST_REFRESH_FILE"
+    write_status_json
+}
+
+cleanup_rules() {
+    local wg_if="$1" wgc_mss="$2" extra_if="$3" extra_mss="$4" fwmark="$5" ipset_name="$6" remove_extra="${7:-0}"
+    local wgc_min=$((wgc_mss + 1))
+    local extra_min=$((extra_mss + 1))
+
+    ip rule del fwmark "${fwmark}/${fwmark}" table "$wg_if" prio 9999 2>/dev/null || \
+        ip rule del fwmark "${fwmark}/${fwmark}" table "$wg_if" 2>/dev/null || true
+
+    iptables -t mangle -D PREROUTING -m set --match-set "$ipset_name" dst -j MARK --set-mark "${fwmark}/${fwmark}" 2>/dev/null || true
+    iptables -t mangle -D OUTPUT -m set --match-set "$ipset_name" dst -j MARK --set-mark "${fwmark}/${fwmark}" 2>/dev/null || true
+
+    if [ "$wgc_mss" -gt 0 ] 2>/dev/null && [ -n "$wg_if" ]; then
+        iptables -t mangle -D POSTROUTING -o "$wg_if" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_min}:65535" -j TCPMSS --set-mss "$wgc_mss" 2>/dev/null || true
+        iptables -t mangle -D FORWARD -i "$wg_if" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_min}:65535" -j TCPMSS --set-mss "$wgc_mss" 2>/dev/null || true
+    fi
+
+    if [ "$remove_extra" = "1" ] && [ -n "$extra_if" ] && [ "$extra_mss" -gt 0 ] 2>/dev/null; then
+        iptables -t mangle -D POSTROUTING -o "$extra_if" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_min}:65535" -j TCPMSS --set-mss "$extra_mss" 2>/dev/null || true
+        iptables -t mangle -D FORWARD -i "$extra_if" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${extra_min}:65535" -j TCPMSS --set-mss "$extra_mss" 2>/dev/null || true
+    fi
+
+    if [ -x /usr/sbin/cru ]; then
+        /usr/sbin/cru d "$CRON_TAG" 2>/dev/null || true
+    fi
+}
+
+apply_rules() {
+    load_config
+    rm -f "$STOP_FLAG"
+    ensure_extra_mss
+
+    if [ "$CFG_ENABLED" != "1" ]; then
+        return 1
+    fi
+
+    ensure_ipset_exists
+    ensure_dns_intercept
+
+    # Mark traffic destined for ipset (LAN forwarded + router originated)
+    iptables -t mangle -C PREROUTING -m set --match-set "$CFG_IPSET_NAME" dst -j MARK --set-mark "${CFG_FWMARK}/${CFG_FWMARK}" 2>/dev/null || \
+        iptables -t mangle -I PREROUTING 1 -m set --match-set "$CFG_IPSET_NAME" dst -j MARK --set-mark "${CFG_FWMARK}/${CFG_FWMARK}"
+    iptables -t mangle -C OUTPUT -m set --match-set "$CFG_IPSET_NAME" dst -j MARK --set-mark "${CFG_FWMARK}/${CFG_FWMARK}" 2>/dev/null || \
+        iptables -t mangle -I OUTPUT 1 -m set --match-set "$CFG_IPSET_NAME" dst -j MARK --set-mark "${CFG_FWMARK}/${CFG_FWMARK}"
+
+    # Ensure ZAPRET mangle/nat chains (if active) exempt marked split-tunnel flows
+    if iptables -t mangle -S ZAPRET >/dev/null 2>&1; then
+        iptables -t mangle -C ZAPRET -m mark --mark "${CFG_FWMARK}/${CFG_FWMARK}" -j RETURN 2>/dev/null || \
+            iptables -t mangle -I ZAPRET 1 -m mark --mark "${CFG_FWMARK}/${CFG_FWMARK}" -j RETURN
+    fi
+    if iptables -t nat -S ZAPRET >/dev/null 2>&1; then
+        iptables -t nat -C ZAPRET -m mark --mark "${CFG_FWMARK}/${CFG_FWMARK}" -j RETURN 2>/dev/null || \
+            iptables -t nat -I ZAPRET 1 -m mark --mark "${CFG_FWMARK}/${CFG_FWMARK}" -j RETURN
+    fi
+
+    # Symmetric WireGuard TCPMSS clamping using xt_tcpmss upper-bound guards
+    if [ "$CFG_WGC_MSS" -gt 0 ] 2>/dev/null; then
+        local wgc_mss_min=$((CFG_WGC_MSS + 1))
+        iptables -t mangle -C POSTROUTING -o "$CFG_WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_mss_min}:65535" -j TCPMSS --set-mss "$CFG_WGC_MSS" 2>/dev/null || \
+            iptables -t mangle -I POSTROUTING 1 -o "$CFG_WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_mss_min}:65535" -j TCPMSS --set-mss "$CFG_WGC_MSS"
+        iptables -t mangle -C FORWARD -i "$CFG_WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_mss_min}:65535" -j TCPMSS --set-mss "$CFG_WGC_MSS" 2>/dev/null || \
+            iptables -t mangle -I FORWARD 1 -i "$CFG_WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss "${wgc_mss_min}:65535" -j TCPMSS --set-mss "$CFG_WGC_MSS"
+    fi
+
+    # Policy routing rule -> table wgcX
+    ip rule show | grep -qE "fwmark ${CFG_FWMARK}/${CFG_FWMARK} lookup ${CFG_WG_IFACE}([[:space:]]|$)" || \
+        ip rule add fwmark "${CFG_FWMARK}/${CFG_FWMARK}" table "$CFG_WG_IFACE" prio 9999
+
+    # Ensure hourly refresh cron
+    if [ -x /usr/sbin/cru ]; then
+        /usr/sbin/cru a "$CRON_TAG" "0 * * * * /jffs/scripts/wg-bypass refresh"
+    fi
+
+    # Self-heal WebUI mount/cache if missing
+    if ! grep -q "tabName: \"$TAB_NAME\"" /www/require/modules/menuTree.js 2>/dev/null || [ ! -f "$WWWEXT_DIR/config.json" ]; then
+        webui >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+start() {
+    if ! apply_rules; then
+        log_msg "WG Bypass is disabled in config.json."
+        write_status_json
+        return 0
+    fi
+
+    local desired_state cur_state
+    desired_state=$(get_desired_dnsmasq_state)
+    cur_state=$(cat "$DNSMASQ_STATE_FILE" 2>/dev/null || true)
+
+    if [ "$desired_state" != "$cur_state" ]; then
+        populate_static_cidrs
+        log_msg "Syncing dnsmasq and $CFG_IPSET_NAME ipset (state=$desired_state)..."
+        (
+            eval "exec $LOCK_FD>&-" 2>/dev/null || true
+            service restart_dnsmasq >/dev/null 2>&1
+            sleep 2
+            refresh_ipset >/dev/null 2>&1
+            [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+        ) >/dev/null 2>&1 &
+    else
+        local entries
+        entries=$(ipset list "$CFG_IPSET_NAME" 2>/dev/null | grep -c '^[0-9]' || true)
+        if [ "${entries:-0}" -le 5 ] 2>/dev/null; then
+            populate_static_cidrs
+            (
+                eval "exec $LOCK_FD>&-" 2>/dev/null || true
+                refresh_ipset >/dev/null 2>&1
+            ) >/dev/null 2>&1 &
+        fi
+    fi
+
+    sync_webui_cache
+}
+
+apply() {
+    if ! apply_rules; then
+        stop full
+        return 0
+    fi
+
+    ipset flush "$CFG_IPSET_NAME" 2>/dev/null || true
+    populate_static_cidrs
+    log_msg "Applying configuration and restarting dnsmasq..."
+    service restart_dnsmasq >/dev/null 2>&1 || true
+    sleep 2
+    refresh_ipset >/dev/null 2>&1
+    [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+    sync_webui_cache
+    log_msg "Applied WG Bypass configuration ($CFG_WG_IFACE, $(count_entries "$DOMAINS_FILE") domains, $(count_entries "$CIDRS_FILE") static CIDRs)."
+}
+
+stop() {
+    local stop_mode="${1:-}"
+    local remove_extra="${2:-0}"
+    load_config
+    [ "$remove_extra" != "1" ] && ensure_extra_mss
+
+    cleanup_rules "$CFG_WG_IFACE" "$CFG_WGC_MSS" "$CFG_EXTRA_MSS_IFACE" "$CFG_EXTRA_MSS" "$CFG_FWMARK" "$CFG_IPSET_NAME" "$remove_extra"
+
+    # Only drop LAN port-53 REDIRECT if Zapret is not actively running
+    if ! pidof nfqws >/dev/null 2>&1 && ! pidof tpws >/dev/null 2>&1; then
+        iptables -t nat -D PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || true
+        iptables -t nat -D PREROUTING -i br0 -p tcp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || true
+    fi
+
+    if [ "$stop_mode" = "full" ] || [ "$CFG_ENABLED" != "1" ]; then
+        mkdir -p "$PID_DIR"
+        touch "$STOP_FLAG"
+        if grep -q "^1:" "$DNSMASQ_STATE_FILE" 2>/dev/null; then
+            (
+                eval "exec $LOCK_FD>&-" 2>/dev/null || true
+                service restart_dnsmasq >/dev/null 2>&1
+            ) >/dev/null 2>&1 &
+        fi
+    fi
+
+    [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+    sync_webui_cache
+    log_msg "WG Bypass stopped."
+}
+
+webui() {
+    load_config
+    [ -f "$WEBUI_ASP_SRC" ] || {
+        log_err "Error: $WEBUI_ASP_SRC not found."
+        return 1
+    }
+
+    mkdir -p /tmp/var/wwwext "$WWWEXT_DIR"
+
+    eval "exec $WEBUI_LOCK_FD>\"$WEBUI_LOCK_FILE\""
+    flock -x "$WEBUI_LOCK_FD"
+
+    # Two-pass slot scan: Pass 1 reuses existing WG Bypass slot; Pass 2 finds first free slot
+    local slot="" i=1 title_file asp_file
+    while [ "$i" -le 20 ]; do
+        title_file="/tmp/var/wwwext/user${i}.title"
+        if [ -f "$title_file" ] && [ "$(cat "$title_file" 2>/dev/null)" = "$TAB_NAME" ]; then
+            slot="user${i}"
+            break
+        fi
+        i=$((i + 1))
+    done
+
+    if [ -z "$slot" ]; then
+        i=1
+        while [ "$i" -le 20 ]; do
+            title_file="/tmp/var/wwwext/user${i}.title"
+            asp_file="/tmp/var/wwwext/user${i}.asp"
+            if [ ! -f "$title_file" ] && [ ! -f "$asp_file" ]; then
+                slot="user${i}"
+                break
+            fi
+            i=$((i + 1))
+        done
+    fi
+
+    if [ -z "$slot" ]; then
+        flock -u "$WEBUI_LOCK_FD"
+        eval "exec $WEBUI_LOCK_FD>&-"
+        log_err "Error: No available WebUI slots (user1-user20) found."
+        return 1
+    fi
+
+    sed "s/%%USER_ASP%%/${slot}.asp/g" "$WEBUI_ASP_SRC" > "/tmp/var/wwwext/${slot}.asp"
+    echo -n "$TAB_NAME" > "/tmp/var/wwwext/${slot}.title"
+    chmod 644 "/tmp/var/wwwext/${slot}.asp" "/tmp/var/wwwext/${slot}.title" 2>/dev/null || true
+
+    if [ ! -f /tmp/menuTree.js ]; then
+        cp -fp /www/require/modules/menuTree.js /tmp/menuTree.js
+    fi
+
+    sed -i "/tabName: \"$TAB_NAME\"/d" /tmp/menuTree.js
+
+    awk -v slot="${slot}.asp" -v tab="$TAB_NAME" '
+    {
+        print $0
+        if (!done && $0 ~ /Advanced_VPNDirector\.asp/) {
+            print "\t\t{url: \"" slot "\", tabName: \"" tab "\"},"
+            done = 1
+        }
+    }' /tmp/menuTree.js > /tmp/menuTree.js.wgb.tmp && mv /tmp/menuTree.js.wgb.tmp /tmp/menuTree.js
+
+    umount /www/require/modules/menuTree.js 2>/dev/null || true
+    mount --bind /tmp/menuTree.js /www/require/modules/menuTree.js
+
+    flock -u "$WEBUI_LOCK_FD"
+    eval "exec $WEBUI_LOCK_FD>&-"
+
+    sync_webui_cache
+    fix_perms >/dev/null 2>&1 || true
+    log_msg "Mounted $TAB_NAME WebUI page under VPN as ${slot}.asp"
+}
+
+service_event() {
+    local ev_type="${1:-}"
+    local ev_target="${2:-}"
+
+    if [ "$ev_type" = "wgbypassrefresh" ] || [ "$ev_target" = "wgbypassrefresh" ]; then
+        log_msg "Refreshing ipset via service_event..."
+        refresh_ipset >/dev/null 2>&1
+        [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+        log_msg "IPSet refresh complete ($(ipset list "$CFG_IPSET_NAME" 2>/dev/null | grep -c '^[0-9]' || true) entries)."
+        return 0
+    fi
+
+    load_config
+    local old_wg_iface="$CFG_WG_IFACE"
+    local old_wgc_mss="$CFG_WGC_MSS"
+    local old_extra_iface="$CFG_EXTRA_MSS_IFACE"
+    local old_extra_mss="$CFG_EXTRA_MSS"
+    local old_fwmark="$CFG_FWMARK"
+    local old_ipset_name="$CFG_IPSET_NAME"
+
+    if [ -f "$CUSTOM_SETTINGS_FILE" ] && grep -q "^wgb_" "$CUSTOM_SETTINGS_FILE"; then
+        local new_enabled="$CFG_ENABLED"
+        local new_wg_iface="$CFG_WG_IFACE"
+        local new_wgc_mss="$CFG_WGC_MSS"
+        local new_extra_iface="$CFG_EXTRA_MSS_IFACE"
+        local new_extra_mss="$CFG_EXTRA_MSS"
+        local new_ipset_timeout="$CFG_IPSET_TIMEOUT"
+        local new_dns_intercept="$CFG_DNS_INTERCEPT"
+        local new_bypass_div="$CFG_BYPASS_DIVERSION"
+        local dom_clear="0"
+        local cidr_clear="0"
+        local dom_chunks_file="/tmp/wgb_dom_chunks.$$"
+        local cidr_chunks_file="/tmp/wgb_cidr_chunks.$$"
+        : > "$dom_chunks_file"
+        : > "$cidr_chunks_file"
+
+        local line key val idx
+        while IFS= read -r line || [ -n "$line" ]; do
+            key="${line%% *}"
+            case "$line" in
+                *" "*) val="${line#* }" ;;
+                *) val="" ;;
+            esac
+            val=$(printf '%s' "$val" | tr -d '\r')
+            case "$key" in
+                wgb_enabled)
+                    case "$val" in 0|1) new_enabled="$val" ;; esac
+                    ;;
+                wgb_wg_iface)
+                    is_valid_wg_iface "$val" && new_wg_iface="$val"
+                    ;;
+                wgb_wgc_mss)
+                    is_valid_uint "$val" && [ "$val" -le 1500 ] && new_wgc_mss="$val"
+                    ;;
+                wgb_extra_mss_iface)
+                    is_valid_iface_name "$val" && new_extra_iface="$val"
+                    ;;
+                wgb_extra_mss)
+                    is_valid_uint "$val" && [ "$val" -le 1500 ] && new_extra_mss="$val"
+                    ;;
+                wgb_ipset_timeout)
+                    is_valid_uint "$val" && [ "$val" -le 2147483 ] && new_ipset_timeout="$val"
+                    ;;
+                wgb_dns_intercept)
+                    case "$val" in 0|1) new_dns_intercept="$val" ;; esac
+                    ;;
+                wgb_bypass_diversion)
+                    case "$val" in 0|1) new_bypass_div="$val" ;; esac
+                    ;;
+                wgb_dom_clear)
+                    case "$val" in 0|1) dom_clear="$val" ;; esac
+                    ;;
+                wgb_cidr_clear)
+                    case "$val" in 0|1) cidr_clear="$val" ;; esac
+                    ;;
+                wgb_dom_[0-9]*)
+                    idx="${key#wgb_dom_}"
+                    is_valid_uint "$idx" && printf '%s\t%s\n' "$idx" "$val" >> "$dom_chunks_file"
+                    ;;
+                wgb_cidr_[0-9]*)
+                    idx="${key#wgb_cidr_}"
+                    is_valid_uint "$idx" && printf '%s\t%s\n' "$idx" "$val" >> "$cidr_chunks_file"
+                    ;;
+            esac
+        done < "$CUSTOM_SETTINGS_FILE"
+
+        # Clean only wgb_* keys while preserving all other addons' settings
+        grep -v "^wgb_" "$CUSTOM_SETTINGS_FILE" > /tmp/wgb_custom_settings.tmp 2>/dev/null || true
+        mv /tmp/wgb_custom_settings.tmp "$CUSTOM_SETTINGS_FILE"
+        chmod 644 "$CUSTOM_SETTINGS_FILE" 2>/dev/null || true
+
+        CFG_ENABLED="$new_enabled"
+        CFG_WG_IFACE="$new_wg_iface"
+        CFG_WGC_MSS="$new_wgc_mss"
+        CFG_EXTRA_MSS_IFACE="$new_extra_iface"
+        CFG_EXTRA_MSS="$new_extra_mss"
+        CFG_IPSET_TIMEOUT="$new_ipset_timeout"
+        CFG_DNS_INTERCEPT="$new_dns_intercept"
+        CFG_BYPASS_DIVERSION="$new_bypass_div"
+        write_config
+
+        # Assemble and validate domains list (never wipe unless wgb_dom_clear=1)
+        local dom_raw=""
+        if [ -s "$dom_chunks_file" ]; then
+            dom_raw=$(sort -n -k1,1 "$dom_chunks_file" | cut -f2- | tr '\n' ',')
+        fi
+        rm -f "$dom_chunks_file"
+
+        if [ -n "$dom_raw" ] || [ "$dom_clear" = "1" ]; then
+            local parsed_doms="" cur_doms
+            if [ -n "$dom_raw" ]; then
+                parsed_doms=$(printf '%s\n' "$dom_raw" | tr ',' '\n' | awk '
+                {
+                    d = $0
+                    gsub(/\r/, "", d)
+                    sub(/^[[:space:]]+/, "", d); sub(/[[:space:]]+$/, "", d)
+                    if (d == "" || d ~ /^#/) next
+                    sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", d)
+                    sub(/[\/?#:].*$/, "", d)
+                    d = tolower(d)
+                    gsub(/^[.[:space:]]+|[.[:space:]]+$/, "", d)
+                    if (d ~ /\.\./ || d !~ /\./) next
+                    if (d ~ /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/ && !seen[d]++) print d
+                }')
+            fi
+            cur_doms=$(count_entries "$DOMAINS_FILE")
+            if [ -n "$parsed_doms" ]; then
+                [ "$cur_doms" -gt 0 ] 2>/dev/null && cp -f "$DOMAINS_FILE" "${DOMAINS_FILE}.bak"
+                printf '%s\n' "$parsed_doms" > "$DOMAINS_FILE"
+            elif [ "$dom_clear" = "1" ]; then
+                [ "$cur_doms" -gt 0 ] 2>/dev/null && cp -f "$DOMAINS_FILE" "${DOMAINS_FILE}.bak"
+                : > "$DOMAINS_FILE"
+            else
+                log_msg "service_event: domain submission yielded 0 valid domains; preserving existing domains.txt ($cur_doms)."
+            fi
+        fi
+
+        # Assemble and validate static CIDRs list (never wipe unless wgb_cidr_clear=1)
+        local cidr_raw=""
+        if [ -s "$cidr_chunks_file" ]; then
+            cidr_raw=$(sort -n -k1,1 "$cidr_chunks_file" | cut -f2- | tr '\n' ',')
+        fi
+        rm -f "$cidr_chunks_file"
+
+        if [ -n "$cidr_raw" ] || [ "$cidr_clear" = "1" ]; then
+            local parsed_cidrs="" cur_cidrs
+            if [ -n "$cidr_raw" ]; then
+                parsed_cidrs=$(printf '%s\n' "$cidr_raw" | tr ',' '\n' | while IFS= read -r tok; do
+                    tok=$(printf '%s' "$tok" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+                    [ -n "$tok" ] || continue
+                    if is_valid_cidr "$tok"; then
+                        printf '%s\n' "$tok"
+                    else
+                        log_err "service_event: ignoring invalid CIDR '$tok'"
+                    fi
+                done | awk '!seen[$0]++')
+            fi
+            cur_cidrs=$(count_entries "$CIDRS_FILE")
+            if [ -n "$parsed_cidrs" ]; then
+                [ "$cur_cidrs" -gt 0 ] 2>/dev/null && cp -f "$CIDRS_FILE" "${CIDRS_FILE}.bak"
+                printf '%s\n' "$parsed_cidrs" > "$CIDRS_FILE"
+            elif [ "$cidr_clear" = "1" ]; then
+                [ "$cur_cidrs" -gt 0 ] 2>/dev/null && cp -f "$CIDRS_FILE" "${CIDRS_FILE}.bak"
+                : > "$CIDRS_FILE"
+            else
+                log_msg "service_event: CIDR submission yielded 0 valid entries; preserving existing cidrs.txt ($cur_cidrs)."
+            fi
+        fi
+
+        fix_perms >/dev/null 2>&1 || true
+    fi
+
+    # Remove old interface / MSS rules if settings changed
+    if [ "$old_wg_iface" != "$CFG_WG_IFACE" ] || [ "$old_wgc_mss" != "$CFG_WGC_MSS" ] || \
+       [ "$old_extra_iface" != "$CFG_EXTRA_MSS_IFACE" ] || [ "$old_extra_mss" != "$CFG_EXTRA_MSS" ]; then
+        cleanup_rules "$old_wg_iface" "$old_wgc_mss" "$old_extra_iface" "$old_extra_mss" "$old_fwmark" "$old_ipset_name" "1"
+    fi
+
+    log_msg "Applying configuration via service_event..."
+    if [ "$CFG_ENABLED" = "1" ]; then
+        apply
+    else
+        stop full
+    fi
+    webui
+}
+
+add_domain() {
+    [ $# -gt 0 ] || { echo "Usage: $0 add-domain <domain>..." >&2; return 1; }
+    load_config
+    local changed=0 raw norm
+    for raw in "$@"; do
+        norm=$(normalize_domain "$raw") || {
+            log_err "Invalid domain: $raw"
+            continue
+        }
+        if grep -Fqx "$norm" "$DOMAINS_FILE" 2>/dev/null; then
+            echo "Already present: $norm"
+        else
+            if [ "$changed" -eq 0 ] && [ -s "$DOMAINS_FILE" ]; then
+                cp -f "$DOMAINS_FILE" "${DOMAINS_FILE}.bak"
+            fi
+            printf '%s\n' "$norm" >> "$DOMAINS_FILE"
+            echo "Added domain: $norm"
+            changed=1
+        fi
+    done
+    if [ "$changed" -eq 1 ]; then
+        sync_webui_cache
+        apply
+    fi
+}
+
+rm_domain() {
+    [ $# -gt 0 ] || { echo "Usage: $0 rm-domain <domain>..." >&2; return 1; }
+    load_config
+    local changed=0 raw norm tmp="/tmp/wgb_domains_rm.$$"
+    for raw in "$@"; do
+        norm=$(normalize_domain "$raw") || norm=$(printf '%s' "$raw" | tr 'A-Z' 'a-z')
+        if grep -Fqx "$norm" "$DOMAINS_FILE" 2>/dev/null; then
+            if [ "$changed" -eq 0 ] && [ -s "$DOMAINS_FILE" ]; then
+                cp -f "$DOMAINS_FILE" "${DOMAINS_FILE}.bak"
+            fi
+            grep -Fvx "$norm" "$DOMAINS_FILE" > "$tmp" || true
+            mv "$tmp" "$DOMAINS_FILE"
+            echo "Removed domain: $norm"
+            changed=1
+        else
+            echo "Not found: $norm"
+        fi
+    done
+    rm -f "$tmp"
+    if [ "$changed" -eq 1 ]; then
+        sync_webui_cache
+        apply
+    fi
+}
+
+add_cidr() {
+    [ $# -gt 0 ] || { echo "Usage: $0 add-cidr <ip|cidr>..." >&2; return 1; }
+    load_config
+    ensure_ipset_exists
+    local changed=0 tok
+    for tok in "$@"; do
+        tok=$(printf '%s' "$tok" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if ! is_valid_cidr "$tok"; then
+            log_err "Invalid IPv4/CIDR: $tok"
+            continue
+        fi
+        if grep -Fqx "$tok" "$CIDRS_FILE" 2>/dev/null; then
+            echo "Already present: $tok"
+        else
+            if [ "$changed" -eq 0 ] && [ -s "$CIDRS_FILE" ]; then
+                cp -f "$CIDRS_FILE" "${CIDRS_FILE}.bak"
+            fi
+            printf '%s\n' "$tok" >> "$CIDRS_FILE"
+            if [ "$CFG_IPSET_TIMEOUT" -gt 0 ] 2>/dev/null; then
+                ipset -exist add "$CFG_IPSET_NAME" "$tok" timeout 0 2>/dev/null || true
+            else
+                ipset -exist add "$CFG_IPSET_NAME" "$tok" 2>/dev/null || true
+            fi
+            echo "Added static IP/CIDR: $tok"
+            changed=1
+        fi
+    done
+    if [ "$changed" -eq 1 ]; then
+        [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+        sync_webui_cache
+    fi
+}
+
+rm_cidr() {
+    [ $# -gt 0 ] || { echo "Usage: $0 rm-cidr <ip|cidr>..." >&2; return 1; }
+    load_config
+    local changed=0 tok tmp="/tmp/wgb_cidrs_rm.$$"
+    for tok in "$@"; do
+        tok=$(printf '%s' "$tok" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if grep -Fqx "$tok" "$CIDRS_FILE" 2>/dev/null; then
+            if [ "$changed" -eq 0 ] && [ -s "$CIDRS_FILE" ]; then
+                cp -f "$CIDRS_FILE" "${CIDRS_FILE}.bak"
+            fi
+            grep -Fvx "$tok" "$CIDRS_FILE" > "$tmp" || true
+            mv "$tmp" "$CIDRS_FILE"
+            ipset del "$CFG_IPSET_NAME" "$tok" 2>/dev/null || true
+            echo "Removed static IP/CIDR: $tok"
+            changed=1
+        else
+            echo "Not found: $tok"
+        fi
+    done
+    rm -f "$tmp"
+    if [ "$changed" -eq 1 ]; then
+        [ -x /bin/fc ] && /bin/fc flush >/dev/null 2>&1 || true
+        sync_webui_cache
+    fi
+}
+
+list_entries() {
+    load_config
+    echo "=== Domains ($(count_entries "$DOMAINS_FILE")) ==="
+    grep -v '^[[:space:]]*\(#\|$\)' "$DOMAINS_FILE" 2>/dev/null || true
+    echo ""
+    echo "=== Static IPs / CIDRs ($(count_entries "$CIDRS_FILE")) ==="
+    grep -v '^[[:space:]]*\(#\|$\)' "$CIDRS_FILE" 2>/dev/null || true
+}
+
+test_domain() {
+    local raw="${1:-}"
+    [ -n "$raw" ] || { echo "Usage: $0 test <domain>" >&2; return 1; }
+    load_config
+    local dom
+    dom=$(normalize_domain "$raw") || { echo "Invalid domain: $raw" >&2; return 1; }
+
+    echo "=== WG Bypass Routing Test: $dom ==="
+    local probe="$dom" matched=""
+    while :; do
+        if grep -Fqx "$probe" "$DOMAINS_FILE" 2>/dev/null; then
+            matched="$probe"
+            break
+        fi
+        case "$probe" in
+            *.*) probe="${probe#*.}" ;;
+            *) break ;;
+        esac
+    done
+
+    if [ -n "$matched" ]; then
+        echo "domains.txt : MATCH ($matched)"
+    else
+        echo "domains.txt : NO MATCH"
+    fi
+
+    local ips
+    ips=$(nslookup "$dom" 127.0.0.1 2>/dev/null | awk 'found && /^Address / { if ($3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print $3 } /^Name:/ { found=1 }')
+    if [ -z "$ips" ]; then
+        echo "DNS lookup  : failed / no IPv4 records via 127.0.0.1"
+        return 1
+    fi
+
+    local ip in_set route_out
+    for ip in $ips; do
+        if ipset test "$CFG_IPSET_NAME" "$ip" >/dev/null 2>&1; then
+            in_set="YES"
+        else
+            in_set="NO"
+        fi
+        route_out=$(ip route get "$ip" mark "$CFG_FWMARK" 2>/dev/null | tr '\n' ' ')
+        echo "IP $ip -> ipset($CFG_IPSET_NAME)=$in_set | marked-route: $route_out"
+    done
+}
+
+status() {
+    load_config
+    local wg_state="DOWN" wg_ip="" wg_mtu="" wg_desc="" rule_state="INACTIVE"
+    local ipset_count="0" webui_slot="" cron_line="" extra_mss_disp="none"
+
+    if ip link show "$CFG_WG_IFACE" 2>/dev/null | grep -q "UP"; then
+        wg_state="UP"
+    fi
+    wg_ip=$(ip -4 addr show "$CFG_WG_IFACE" 2>/dev/null | awk '/inet / {print $2; exit}')
+    wg_mtu=$(ip link show "$CFG_WG_IFACE" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}')
+    wg_desc=$(nvram get "${CFG_WG_IFACE}_desc" 2>/dev/null)
+    ip rule show 2>/dev/null | grep -qE "fwmark ${CFG_FWMARK}/${CFG_FWMARK} lookup ${CFG_WG_IFACE}([[:space:]]|$)" && rule_state="ACTIVE"
+    ipset_count=$(ipset list "$CFG_IPSET_NAME" 2>/dev/null | grep -c '^[0-9]' || true)
+    webui_slot=$(get_webui_slot 2>/dev/null || echo "unmounted")
+    cron_line=$(/usr/sbin/cru l 2>/dev/null | grep "$CRON_TAG" || echo "none")
+    if [ -n "$CFG_EXTRA_MSS_IFACE" ] && [ "$CFG_EXTRA_MSS" -gt 0 ] 2>/dev/null; then
+        extra_mss_disp="${CFG_EXTRA_MSS_IFACE}=${CFG_EXTRA_MSS}"
+    fi
+
+    echo "=== WG Bypass Status ==="
+    echo "Enabled       : $CFG_ENABLED (stopped_flag=$([ -f "$STOP_FLAG" ] && echo 1 || echo 0))"
+    echo "Tunnel        : $CFG_WG_IFACE [$wg_state] ${wg_ip:-no-ip} mtu=${wg_mtu:-n/a}${wg_desc:+ ($wg_desc)}"
+    echo "Policy Rule   : $rule_state (fwmark ${CFG_FWMARK}/${CFG_FWMARK} -> table $CFG_WG_IFACE)"
+    echo "IPSet         : $CFG_IPSET_NAME (${ipset_count:-0} active entries, timeout=${CFG_IPSET_TIMEOUT}s)"
+    echo "Lists         : $(count_entries "$DOMAINS_FILE") domains, $(count_entries "$CIDRS_FILE") static CIDRs"
+    echo "Diversion Byp : $CFG_BYPASS_DIVERSION | DNS Intercept: $CFG_DNS_INTERCEPT"
+    echo "MSS Clamp     : $CFG_WG_IFACE=${CFG_WGC_MSS} | Extra MSS: $extra_mss_disp"
+    echo "dnsmasq State : $(cat "$DNSMASQ_STATE_FILE" 2>/dev/null || echo none)"
+    echo "Last Refresh  : $(cat "$LAST_REFRESH_FILE" 2>/dev/null || echo unknown)"
+    echo "WebUI Slot    : $webui_slot (tab: VPN -> $TAB_NAME)"
+    echo "Cron          : $cron_line"
+    echo ""
+    echo "=== mangle Rules ==="
+    iptables -t mangle -S PREROUTING 2>/dev/null | grep -E "${CFG_IPSET_NAME}|${CFG_FWMARK}" || echo "(none in PREROUTING)"
+    iptables -t mangle -S OUTPUT 2>/dev/null | grep -E "${CFG_IPSET_NAME}|${CFG_FWMARK}" || echo "(none in OUTPUT)"
+    iptables -t mangle -S FORWARD 2>/dev/null | grep -E "${CFG_WG_IFACE}${CFG_EXTRA_MSS_IFACE:+|$CFG_EXTRA_MSS_IFACE}" || true
+    iptables -t mangle -S POSTROUTING 2>/dev/null | grep -E "${CFG_WG_IFACE}${CFG_EXTRA_MSS_IFACE:+|$CFG_EXTRA_MSS_IFACE}" || true
+}
+
+uninstall_addon() {
+    local purge="0"
+    [ "${1:-}" = "--purge" ] && purge="1"
+
+    echo "=== Uninstalling WG Bypass ==="
+    stop full 1
+
+    # Remove WebUI slot and menuTree entry under shared lock
+    eval "exec $WEBUI_LOCK_FD>\"$WEBUI_LOCK_FILE\""
+    flock -x "$WEBUI_LOCK_FD"
+    local f
+    for f in /tmp/var/wwwext/user*.title; do
+        [ -f "$f" ] || continue
+        if [ "$(cat "$f" 2>/dev/null)" = "$TAB_NAME" ]; then
+            rm -f "$f" "${f%.title}.asp"
+        fi
+    done
+    if [ -f /tmp/menuTree.js ]; then
+        sed -i "/tabName: \"$TAB_NAME\"/d" /tmp/menuTree.js
+        umount /www/require/modules/menuTree.js 2>/dev/null || true
+        mount --bind /tmp/menuTree.js /www/require/modules/menuTree.js
+    fi
+    flock -u "$WEBUI_LOCK_FD"
+    eval "exec $WEBUI_LOCK_FD>&-"
+
+    rm -rf "$WWWEXT_DIR"
+    rm -f "$DNSMASQ_STATE_FILE" "$LAST_REFRESH_FILE" "$STOP_FLAG"
+
+    # Remove hook entries
+    local hf
+    for hf in /jffs/scripts/nat-start /jffs/scripts/firewall-start /jffs/scripts/wgclient-start \
+              /jffs/scripts/services-start /jffs/scripts/dnsmasq.postconf /jffs/scripts/service-event; do
+        if [ -f "$hf" ]; then
+            grep -Fv "/jffs/scripts/wg-bypass" "$hf" > /tmp/wgb_unhook.tmp 2>/dev/null || true
+            mv /tmp/wgb_unhook.tmp "$hf"
+            chmod 755 "$hf" 2>/dev/null || true
+        fi
+    done
+
+    if [ -f /jffs/addons/amtm/personalscript.conf ]; then
+        grep -Fvx "/jffs/scripts/wg-bypass" /jffs/addons/amtm/personalscript.conf > /tmp/wgb_ps.tmp 2>/dev/null || true
+        mv /tmp/wgb_ps.tmp /jffs/addons/amtm/personalscript.conf
+        chmod 644 /jffs/addons/amtm/personalscript.conf
+    fi
+
+    ipset destroy "$CFG_IPSET_NAME" 2>/dev/null || true
+
+    if [ "$purge" = "1" ]; then
+        rm -rf "$ADDON_DIR"
+        echo "Purged $ADDON_DIR."
+    else
+        echo "Preserved $ADDON_DIR (re-run with --purge to delete config and lists)."
+    fi
+
+    rm -f /jffs/scripts/wg-bypass "$LOCK_FILE"
+    log_msg "WG Bypass uninstalled (purge=$purge)."
+    echo "Uninstall complete."
+}
+
+menu_colors() {
+    if [ -t 1 ]; then
+        C_RESET='\033[0m'
+        C_BOLD='\033[1m'
+        C_DIM='\033[2m'
+        C_RED='\033[31m'
+        C_GREEN='\033[32m'
+        C_YELLOW='\033[33m'
+        C_CYAN='\033[36m'
+        C_WHITE='\033[37m'
+        C_BG_GREEN='\033[42;30m'
+        C_BG_RED='\033[41;37m'
+        C_BG_BLUE='\033[44;37m'
+    else
+        C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_WHITE=''
+        C_BG_GREEN=''; C_BG_RED=''; C_BG_BLUE=''
+    fi
+}
+
+badge() {
+    printf "%b %-7s %b" "$1" "$2" "$C_RESET"
+}
+
+menu_row() {
+    printf "  %b%-4s%b %-24s %b%s%b\n" "$C_BG_BLUE" "$1" "$C_RESET" "$2" "$C_DIM" "$3" "$C_RESET"
+}
+
+amtm_menu_header() {
+    load_config
+    local wg_up="DOWN" wg_ip ipset_count dom_count cidr_count
+    ip link show "$CFG_WG_IFACE" 2>/dev/null | grep -q "UP" && wg_up="UP"
+    wg_ip=$(ip -4 addr show "$CFG_WG_IFACE" 2>/dev/null | awk '/inet / {print $2; exit}')
+    ipset_count=$(ipset list "$CFG_IPSET_NAME" 2>/dev/null | grep -c '^[0-9]' || true)
+    dom_count=$(count_entries "$DOMAINS_FILE")
+    cidr_count=$(count_entries "$CIDRS_FILE")
+
+    clear 2>/dev/null || true
+    printf "%b╔══════════════════════════════════════════════════════╗%b\n" "$C_CYAN" "$C_RESET"
+    printf "%b║%b  %bWG Bypass (Asuswrt-Merlin)%b                          %b║%b\n" "$C_CYAN" "$C_RESET" "$C_BOLD$C_WHITE" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf "%b║%b  Domain & CIDR WireGuard split-tunnel panel          %b║%b\n" "$C_CYAN" "$C_DIM" "$C_CYAN" "$C_RESET"
+    printf "%b╚══════════════════════════════════════════════════════╝%b\n\n" "$C_CYAN" "$C_RESET"
+
+    printf "  Status   : "
+    if [ "$CFG_ENABLED" = "1" ] && [ ! -f "$STOP_FLAG" ]; then
+        badge "$C_BG_GREEN" "ENABLED"
+    else
+        badge "$C_BG_RED" "DISABLED"
+    fi
+    printf "   Tunnel: %b%s (%s%s)%b\n" "$C_YELLOW" "$CFG_WG_IFACE" "$wg_up" "${wg_ip:+ $wg_ip}" "$C_RESET"
+    printf "  IPSet    : %b%s%b entries   Domains: %b%s%b   CIDRs: %b%s%b\n\n" \
+        "$C_YELLOW" "${ipset_count:-0}" "$C_RESET" "$C_YELLOW" "$dom_count" "$C_RESET" "$C_YELLOW" "$cidr_count" "$C_RESET"
+}
+
+amtm_menu() {
+    menu_colors
+    local choice dummy input confirm_un purge_ans
+    while true; do
+        amtm_menu_header
+        printf "%b Actions%b\n" "$C_BOLD" "$C_RESET"
+        menu_row "1"  "Status details"       "show tunnel, rules, ipset, and WebUI slot"
+        menu_row "2"  "Add domain"           "add domain(s) to split-tunnel (preserves www.)"
+        menu_row "3"  "Remove domain"        "remove domain(s) from split-tunnel"
+        menu_row "4"  "Add static IP/CIDR"   "add permanent IPv4/CIDR (timeout 0)"
+        menu_row "5"  "Remove static IP/CIDR" "remove IPv4/CIDR from list and ipset"
+        menu_row "6"  "List domains & CIDRs" "display configured split-tunnel targets"
+        menu_row "7"  "Test domain routing"  "resolve domain and check ipset + fwmark route"
+        menu_row "8"  "Refresh IPSet now"    "re-seed static CIDRs & resolve all domains"
+        menu_row "9"  "Start / Apply"        "sync rules, dnsmasq, and pre-seed ipset"
+        menu_row "10" "Stop bypass"          "remove split-tunnel mark & ip rule"
+        menu_row "11" "Re-inject WebUI"      "restore VPN -> WG Bypass tab"
+        menu_row "12" "Fix permissions"      "harden addon and WebUI cache permissions"
+        menu_row "13" "Uninstall addon"      "remove WG Bypass hooks, script, and WebUI"
+        printf "\n  %be%b    Exit\n" "$C_BG_BLUE" "$C_RESET"
+        printf "\n%bChoose option:%b " "$C_BOLD" "$C_RESET"
+        read -r choice
+        echo
+        case "$choice" in
+            1) status ;;
+            2)
+                printf "Enter domain(s) separated by spaces: "
+                read -r input
+                if [ -n "$input" ]; then
+                    set -f
+                    with_lock add_domain $input
+                    set +f
+                fi
+                ;;
+            3)
+                printf "Enter domain(s) to remove separated by spaces: "
+                read -r input
+                if [ -n "$input" ]; then
+                    set -f
+                    with_lock rm_domain $input
+                    set +f
+                fi
+                ;;
+            4)
+                printf "Enter IPv4/CIDR(s) separated by spaces: "
+                read -r input
+                if [ -n "$input" ]; then
+                    set -f
+                    with_lock add_cidr $input
+                    set +f
+                fi
+                ;;
+            5)
+                printf "Enter IPv4/CIDR(s) to remove separated by spaces: "
+                read -r input
+                if [ -n "$input" ]; then
+                    set -f
+                    with_lock rm_cidr $input
+                    set +f
+                fi
+                ;;
+            6) list_entries ;;
+            7)
+                printf "Enter domain to test: "
+                read -r input
+                [ -n "$input" ] && test_domain "$input"
+                ;;
+            8) with_lock refresh_ipset; echo "IPSet refreshed." ;;
+            9) with_lock apply ;;
+            10) with_lock stop full ;;
+            11) webui; fix_perms ;;
+            12) fix_perms ;;
+            13)
+                printf "Uninstall WG Bypass? [y/N]: "
+                read -r confirm_un
+                case "$confirm_un" in
+                    [Yy]*)
+                        printf "Purge /jffs/addons/wg-bypass config & lists too? [y/N]: "
+                        read -r purge_ans
+                        case "$purge_ans" in
+                            [Yy]*) with_lock uninstall_addon --purge; return 0 ;;
+                            *) with_lock uninstall_addon; return 0 ;;
+                        esac
+                        ;;
+                    *) echo "Cancelled." ;;
+                esac
+                ;;
+            [Ee]) return 0 ;;
+            *) echo "Invalid option." ;;
+        esac
+        printf "\n%bPress Enter to continue...%b" "$C_DIM" "$C_RESET"
+        read -r dummy
+    done
+}
+
+case "${1:-menu}" in
+    menu|"")
+        amtm_menu
+        ;;
+    start)
+        with_lock start
+        ;;
+    apply)
+        with_lock apply
+        ;;
+    stop)
+        with_lock stop full
+        ;;
+    restart)
+        with_lock stop
+        with_lock apply
+        ;;
+    refresh)
+        with_lock refresh_ipset
+        ;;
+    status)
+        status
+        ;;
+    list)
+        list_entries
+        ;;
+    test)
+        shift
+        test_domain "${1:-}"
+        ;;
+    add-domain)
+        shift
+        with_lock add_domain "$@"
+        ;;
+    rm-domain)
+        shift
+        with_lock rm_domain "$@"
+        ;;
+    add-cidr)
+        shift
+        with_lock add_cidr "$@"
+        ;;
+    rm-cidr)
+        shift
+        with_lock rm_cidr "$@"
+        ;;
+    webui)
+        webui
+        ;;
+    service_event)
+        shift
+        with_lock service_event "$@"
+        ;;
+    dnsmasq_postconf)
+        dnsmasq_postconf "${2:-}"
+        ;;
+    fix_perms)
+        fix_perms
+        ;;
+    uninstall)
+        shift
+        with_lock uninstall_addon "${1:-}"
+        ;;
+    *)
+        echo "Usage: $0 {menu|start|apply|stop|restart|refresh|status|list|test <domain>|add-domain <d...>|rm-domain <d...>|add-cidr <c...>|rm-cidr <c...>|webui|service_event|dnsmasq_postconf|fix_perms|uninstall [--purge]}"
+        exit 1
+        ;;
+esac

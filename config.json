@@ -1,0 +1,12 @@
+{
+  "enabled": "1",
+  "wg_iface": "wgc1",
+  "ipset_name": "wg_bypass",
+  "fwmark": "0x1000",
+  "wgc_mss": "1280",
+  "extra_mss_iface": "",
+  "extra_mss": "0",
+  "ipset_timeout": "86400",
+  "dns_intercept": "1",
+  "bypass_diversion": "1"
+}
