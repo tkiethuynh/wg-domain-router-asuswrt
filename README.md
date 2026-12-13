@@ -25,13 +25,13 @@ Log in to your router via SSH and run:
 ### Online Single-Command Installer
 
 ```sh
-curl -fsSL "https://github.com/tkiethuynh/wg-bypass-asuswrt/releases/latest/download/install.sh" | sh
+curl -fsSL "https://github.com/tkiethuynh/wg-domain-bypass-asuswrt/releases/latest/download/install.sh" | sh
 ```
 
 ### Manual / Local Installation
 
 ```sh
-tar -czf - -C /path/to/wg-bypass-asuswrt --exclude=.git . \
+tar -czf - -C /path/to/wg-domain-bypass-asuswrt --exclude=.git . \
   | ssh router 'rm -rf /tmp/wg-bypass-install && mkdir -p /tmp/wg-bypass-install && tar -xzf - -C /tmp/wg-bypass-install && sh /tmp/wg-bypass-install/install.sh && rm -rf /tmp/wg-bypass-install'
 ```
 

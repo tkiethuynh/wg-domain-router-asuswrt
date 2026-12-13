@@ -19,7 +19,7 @@ if [ ! -f "$SCRIPT_DIR/wg-bypass" ] || [ ! -f "$SCRIPT_DIR/userpage_wg_bypass.as
     echo "Local package files not found; downloading latest release archive..."
     ONLINE_TMP="/tmp/wg-bypass-online-install.$$"
     mkdir -p "$ONLINE_TMP"
-    curl -fsSL --retry 3 "https://github.com/tkiethuynh/wg-bypass-asuswrt/releases/latest/download/wg-bypass-merlin.tar.gz" -o "$ONLINE_TMP/wg-bypass-merlin.tar.gz"
+    curl -fsSL --retry 3 "https://github.com/tkiethuynh/wg-domain-bypass-asuswrt/releases/latest/download/wg-bypass-merlin.tar.gz" -o "$ONLINE_TMP/wg-bypass-merlin.tar.gz"
     tar -xzf "$ONLINE_TMP/wg-bypass-merlin.tar.gz" -C "$ONLINE_TMP"
     SCRIPT_DIR="$ONLINE_TMP"
 fi

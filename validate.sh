@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Generic, non-disruptive live verification suite for wg-bypass-asuswrt.
+# Generic, non-disruptive live verification suite for wg-domain-bypass-asuswrt.
 # Set ROUTER_SSH (e.g. "router") or ROUTER_IP / ROUTER_PORT / ROUTER_USER.
 
 if [ -n "${ROUTER_SSH:-}" ]; then
